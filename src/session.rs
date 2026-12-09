@@ -1,0 +1,1480 @@
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use prost::Message;
+use rand::{Rng, RngCore};
+use tokio::fs::{self, File};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{debug, info, warn};
+
+use crate::crypto::{SecureChannel, Ukey2ClientHandshake, Ukey2ServerHandshake};
+use crate::mdns::{encode_endpoint_info_bytes, parse_endpoint_info_bytes, DeviceType};
+use crate::p2p::{
+    build_medium_metadata, build_p2p_socket_upgrade_frame, classify_ip, extract_upgrade_candidate,
+    preferred_local_ip, preferred_mediums, try_join_p2p_wifi, TransportTier,
+};
+use crate::proto::offline::{
+    BandwidthUpgradeNegotiationFrame, BwuEventType, ClientIntroduction, ClientIntroductionAck,
+    ConnectionRequestFrame, ConnectionResponseFrame, DisconnectionFrame, KeepAliveFrame,
+    OfflineFrame, OfflineFrameType, OfflineV1Frame, OfflineVersion, OsInfo, OsType, PacketType,
+    PayloadChunk, PayloadHeader, PayloadTransferFrame, PayloadType, ResponseStatus,
+    SafeToClosePriorChannel, UpgradePathInfo, CHUNK_FLAG_LAST,
+};
+use crate::proto::sharing::{
+    FileMetadata, FileType, IntroductionFrame, PairedKeyEncryptionFrame, PairedKeyResultFrame,
+    PairedKeyResultStatus, SharingConnectionResponseFrame, SharingFrame, SharingFrameType,
+    SharingResponseStatus, SharingV1Frame, SharingVersion, TextMetadata, TextType,
+};
+
+const MAX_FRAME_LEN: usize = 5 * 1024 * 1024;
+const FILE_CHUNK_SIZE: usize = 512 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub device_name: String,
+    pub device_type: DeviceType,
+    pub prefer_p2p: bool,
+    pub os_wifi_connect: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            device_name: "quickshare-rs".to_string(),
+            device_type: DeviceType::Laptop,
+            prefer_p2p: true,
+            os_wifi_connect: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceivedTransfer {
+    pub remote_name: String,
+    pub remote_type: DeviceType,
+    pub pin_code: String,
+    pub files: Vec<PathBuf>,
+    pub texts: Vec<String>,
+    pub upgraded_to_p2p: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum OutboundPayload {
+    Files(Vec<PathBuf>),
+    Text(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct SentTransfer {
+    pub remote_name: String,
+    pub pin_code: String,
+    pub bytes_sent: u64,
+    pub upgraded_to_p2p: bool,
+}
+
+#[derive(Debug)]
+struct IncomingFile {
+    path: PathBuf,
+    file: Option<File>,
+    total_size: u64,
+    received: u64,
+}
+
+/// Read a 4-byte big-endian length-prefixed frame.
+pub async fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_FRAME_LEN {
+        bail!("Invalid frame length: {len}");
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+/// Write a 4-byte big-endian length-prefixed frame.
+pub async fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
+    let len = u32::try_from(data.len()).context("frame too large")?;
+    let mut out = Vec::with_capacity(4 + data.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(data);
+    stream.write_all(&out).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn send_encrypted_offline(
+    stream: &mut TcpStream,
+    ch: &mut SecureChannel,
+    frame: &OfflineFrame,
+) -> Result<()> {
+    let raw = ch.encrypt_frame(frame)?;
+    write_frame(stream, &raw).await
+}
+
+async fn send_sharing_frame(
+    stream: &mut TcpStream,
+    ch: &mut SecureChannel,
+    sharing: &SharingFrame,
+) -> Result<()> {
+    let data = sharing.encode_to_vec();
+    let payload_id: i64 = rand::thread_rng().r#gen();
+    let total = data.len() as i64;
+    let header = PayloadHeader {
+        id: Some(payload_id),
+        r#type: Some(PayloadType::Bytes as i32),
+        total_size: Some(total),
+        is_sensitive: Some(false),
+        ..Default::default()
+    };
+
+    let data_frame = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+            payload_transfer: Some(PayloadTransferFrame {
+                packet_type: Some(PacketType::Data as i32),
+                payload_header: Some(header.clone()),
+                payload_chunk: Some(PayloadChunk {
+                    flags: Some(0),
+                    offset: Some(0),
+                    body: Some(data),
+                    index: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    send_encrypted_offline(stream, ch, &data_frame).await?;
+
+    let last_frame = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+            payload_transfer: Some(PayloadTransferFrame {
+                packet_type: Some(PacketType::Data as i32),
+                payload_header: Some(header),
+                payload_chunk: Some(PayloadChunk {
+                    flags: Some(CHUNK_FLAG_LAST),
+                    offset: Some(total),
+                    body: Some(Vec::new()),
+                    index: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    send_encrypted_offline(stream, ch, &last_frame).await
+}
+
+fn current_os_type() -> i32 {
+    #[cfg(target_os = "windows")]
+    {
+        OsType::Windows as i32
+    }
+    #[cfg(target_os = "macos")]
+    {
+        OsType::Apple as i32
+    }
+    #[cfg(target_os = "linux")]
+    {
+        OsType::Linux as i32
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        OsType::UnknownOsType as i32
+    }
+}
+
+fn make_keepalive_ack() -> OfflineFrame {
+    OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::KeepAlive as i32),
+            keep_alive: Some(KeepAliveFrame {
+                ack: Some(true),
+                timeout_millis: None,
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+fn make_disconnection() -> OfflineFrame {
+    OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::Disconnection as i32),
+            disconnection: Some(DisconnectionFrame {
+                request_safe_to_disconnect: Some(true),
+                ack_safe_to_disconnect: Some(true),
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+fn make_bwu_last_write() -> OfflineFrame {
+    OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::BandwidthUpgradeNegotiation as i32),
+            bandwidth_upgrade_negotiation: Some(BandwidthUpgradeNegotiationFrame {
+                event_type: Some(BwuEventType::LastWriteToPriorChannel as i32),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+fn make_bwu_safe_to_close() -> OfflineFrame {
+    OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::BandwidthUpgradeNegotiation as i32),
+            bandwidth_upgrade_negotiation: Some(BandwidthUpgradeNegotiationFrame {
+                event_type: Some(BwuEventType::SafeToClosePriorChannel as i32),
+                safe_to_close_prior_channel: Some(SafeToClosePriorChannel {
+                    sta_frequency: Some(5180),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+fn make_bwu_upgrade_failure(upgrade_path_info: Option<UpgradePathInfo>) -> OfflineFrame {
+    OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::BandwidthUpgradeNegotiation as i32),
+            bandwidth_upgrade_negotiation: Some(BandwidthUpgradeNegotiationFrame {
+                event_type: Some(BwuEventType::UpgradeFailure as i32),
+                upgrade_path_info,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+/// Handle an inbound Quick Share receiver session over `stream`.
+/// `consent_fn` is called with `(remote_name, pin_code, summary)` and returns `true` to accept.
+pub async fn run_inbound_session<F>(
+    stream: TcpStream,
+    out_dir: &Path,
+    cfg: &SessionConfig,
+    p2p_upgrade_bind: Option<SocketAddr>,
+    mut consent_fn: F,
+) -> Result<ReceivedTransfer>
+where
+    F: FnMut(&str, &str, &str) -> bool,
+{
+    run_inbound_session_async(stream, out_dir, cfg, p2p_upgrade_bind, |r, p, s| {
+        let accepted = consent_fn(&r, &p, &s);
+        async move { accepted }
+    })
+    .await
+}
+
+/// Async-consent variant of `run_inbound_session` for GUI / channel-driven approval.
+pub async fn run_inbound_session_async<F, Fut>(
+    mut stream: TcpStream,
+    out_dir: &Path,
+    cfg: &SessionConfig,
+    p2p_upgrade_bind: Option<SocketAddr>,
+    mut consent_fn: F,
+) -> Result<ReceivedTransfer>
+where
+    F: FnMut(String, String, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    fs::create_dir_all(out_dir).await?;
+    let local_endpoint_id: String = rand::thread_rng()
+        .sample_iter(&rand::distributions::Alphanumeric)
+        .take(4)
+        .map(char::from)
+        .collect();
+
+    // 1. Read ConnectionRequestFrame
+    let req_bytes = read_frame(&mut stream)
+        .await
+        .context("[stage: inbound ConnectionRequest]")?;
+    let req_frame = OfflineFrame::decode(req_bytes.as_slice()).context("decode ConnectionRequest")?;
+    let conn_req = req_frame
+        .v1
+        .and_then(|v| v.connection_request)
+        .ok_or_else(|| anyhow!("Missing ConnectionRequestFrame"))?;
+    let (remote_type, remote_name) = conn_req
+        .endpoint_info
+        .as_deref()
+        .and_then(|b| parse_endpoint_info_bytes(b).ok())
+        .unwrap_or((
+            DeviceType::Unknown,
+            conn_req
+                .endpoint_name
+                .clone()
+                .unwrap_or_else(|| "Unknown".to_string()),
+        ));
+    info!(
+        "Inbound connection from '{}' ({:?}) via {:?}",
+        remote_name,
+        remote_type,
+        stream.peer_addr().ok()
+    );
+
+    // 2. UKEY2 handshake (Server side)
+    let client_init_bytes = read_frame(&mut stream)
+        .await
+        .context("[stage: inbound UKEY2 ClientInit]")?;
+    let (server_hs, server_init_bytes) = match Ukey2ServerHandshake::accept_client_init(&client_init_bytes)
+    {
+        Ok(ok) => ok,
+        Err(alert) => {
+            let _ = write_frame(&mut stream, &alert).await;
+            bail!("[stage: inbound UKEY2] ClientInit rejected");
+        }
+    };
+    write_frame(&mut stream, &server_init_bytes)
+        .await
+        .context("[stage: inbound UKEY2 ServerInit]")?;
+
+    let client_finish_bytes = read_frame(&mut stream)
+        .await
+        .context("[stage: inbound UKEY2 ClientFinish]")?;
+    let mut channel = server_hs
+        .finish(&client_finish_bytes)
+        .context("[stage: inbound UKEY2 finish]")?;
+    let pin_code = channel.pin_code.clone();
+    info!("UKEY2 established with '{remote_name}' | PIN: {pin_code}");
+
+    // 3. Read client's ConnectionResponse(ACCEPT) and send ours
+    let peer_resp_bytes = read_frame(&mut stream)
+        .await
+        .context("[stage: inbound ConnectionResponse]")?;
+    let peer_resp = OfflineFrame::decode(peer_resp_bytes.as_slice())?;
+    let peer_accepted = peer_resp
+        .v1
+        .as_ref()
+        .and_then(|v| v.connection_response.as_ref())
+        .map(|r| {
+            r.response == Some(ResponseStatus::Accept as i32)
+                || (r.response.is_none() && r.status.unwrap_or(0) == 0)
+        })
+        .unwrap_or(false);
+    if !peer_accepted {
+        bail!("Peer rejected Nearby Connection");
+    }
+
+    let our_resp = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::ConnectionResponse as i32),
+            connection_response: Some(ConnectionResponseFrame {
+                status: Some(0),
+                response: Some(ResponseStatus::Accept as i32),
+                os_info: Some(OsInfo {
+                    r#type: Some(current_os_type()),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &our_resp.encode_to_vec()).await?;
+
+    // 4. Send PairedKeyEncryption (no Google account — random 6-byte hash + 72-byte signed_data)
+    let mut hash = [0u8; 6];
+    let mut sig = [0u8; 72];
+    rand::thread_rng().fill_bytes(&mut hash);
+    rand::thread_rng().fill_bytes(&mut sig);
+    let paired_enc = SharingFrame {
+        version: Some(SharingVersion::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(SharingFrameType::PairedKeyEncryption as i32),
+            paired_key_encryption: Some(PairedKeyEncryptionFrame {
+                secret_id_hash: Some(hash.to_vec()),
+                signed_data: Some(sig.to_vec()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    send_sharing_frame(&mut stream, &mut channel, &paired_enc).await?;
+
+    // 5. Optionally offer Direct P2P upgrade if we have a P2P interface or explicit upgrade bind
+    let mut upgraded_to_p2p = false;
+    let upgrade_target: Option<(TcpListener, IpAddr, u16)> = if cfg.prefer_p2p {
+        if let Some(bind_addr) = p2p_upgrade_bind {
+            if let Ok(listener) = TcpListener::bind(bind_addr).await {
+                let local = listener.local_addr()?;
+                Some((listener, local.ip(), local.port()))
+            } else {
+                None
+            }
+        } else if let Some(p2p_iface) = preferred_local_ip() {
+            let current_local = stream.local_addr().map(|a| a.ip()).ok();
+            if p2p_iface.tier == TransportTier::DirectP2p
+                && current_local != Some(IpAddr::V4(p2p_iface.ip))
+            {
+                if let Ok(listener) =
+                    TcpListener::bind(SocketAddr::new(IpAddr::V4(p2p_iface.ip), 0)).await
+                {
+                    let local = listener.local_addr()?;
+                    Some((listener, local.ip(), local.port()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut pending_upgrade_listener: Option<TcpListener> = None;
+    let mut pending_new_stream: Option<TcpStream> = None;
+    if let Some((listener, IpAddr::V4(v4), port)) = upgrade_target {
+        info!("Offering Direct P2P bandwidth upgrade to {v4}:{port}");
+        let bwu_frame = OfflineFrame {
+            version: Some(OfflineVersion::V1 as i32),
+            v1: Some(OfflineV1Frame {
+                r#type: Some(OfflineFrameType::BandwidthUpgradeNegotiation as i32),
+                bandwidth_upgrade_negotiation: Some(build_p2p_socket_upgrade_frame(v4, port)),
+                ..Default::default()
+            }),
+        };
+        send_encrypted_offline(&mut stream, &mut channel, &bwu_frame).await?;
+        pending_upgrade_listener = Some(listener);
+    }
+
+    // 6. Main encrypted message loop
+    let mut byte_buffers: HashMap<i64, Vec<u8>> = HashMap::new();
+    let mut files_map: HashMap<i64, IncomingFile> = HashMap::new();
+    let mut text_payload_ids: HashMap<i64, String> = HashMap::new();
+    let mut completed_files: Vec<PathBuf> = Vec::new();
+    let mut completed_texts: Vec<String> = Vec::new();
+    let mut accepted_transfer = false;
+
+    loop {
+        // If a P2P upgrade listener is active, race incoming upgrade connection against old stream
+        let raw_msg = if let Some(listener) = pending_upgrade_listener.as_ref() {
+            tokio::select! {
+                res = listener.accept() => {
+                    let (mut new_stream, peer_addr) = res?;
+                    info!("Accepted P2P upgrade socket from {peer_addr}");
+                    // Expect ClientIntroduction on new socket
+                    let intro_raw = read_frame(&mut new_stream).await?;
+                    let intro_frame = OfflineFrame::decode(intro_raw.as_slice())?;
+                    let is_intro = intro_frame
+                        .v1
+                        .as_ref()
+                        .and_then(|v| v.bandwidth_upgrade_negotiation.as_ref())
+                        .map(|b| b.event_type == Some(BwuEventType::ClientIntroduction as i32))
+                        .unwrap_or(false);
+                    if !is_intro {
+                        bail!("Expected ClientIntroduction on upgrade socket");
+                    }
+                    let ack_frame = OfflineFrame {
+                        version: Some(OfflineVersion::V1 as i32),
+                        v1: Some(OfflineV1Frame {
+                            r#type: Some(OfflineFrameType::BandwidthUpgradeNegotiation as i32),
+                            bandwidth_upgrade_negotiation: Some(BandwidthUpgradeNegotiationFrame {
+                                event_type: Some(BwuEventType::ClientIntroductionAck as i32),
+                                client_introduction_ack: Some(ClientIntroductionAck {}),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                    };
+                    write_frame(&mut new_stream, &ack_frame.encode_to_vec()).await?;
+                    // Hold new_stream until peer sends LastWriteToPriorChannel on old stream
+                    pending_new_stream = Some(new_stream);
+                    pending_upgrade_listener = None;
+                    continue;
+                }
+                msg = read_frame(&mut stream) => msg?
+            }
+        } else {
+            match read_frame(&mut stream).await {
+                Ok(m) => m,
+                Err(_) if accepted_transfer && files_map.is_empty() && text_payload_ids.is_empty() => {
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+
+        let offline = channel.decrypt_frame(&raw_msg)?;
+        let Some(v1) = offline.v1 else { continue };
+        match OfflineFrameType::try_from(v1.r#type.unwrap_or(0)) {
+            Ok(OfflineFrameType::KeepAlive) => {
+                if let Some(ka) = v1.keep_alive {
+                    if !ka.ack.unwrap_or(false) {
+                        send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ack())
+                            .await?;
+                    }
+                }
+            }
+            Ok(OfflineFrameType::Disconnection) => {
+                info!("Peer sent Disconnection");
+                if v1
+                    .disconnection
+                    .as_ref()
+                    .and_then(|d| d.request_safe_to_disconnect)
+                    .unwrap_or(false)
+                {
+                    let _ = send_encrypted_offline(&mut stream, &mut channel, &make_disconnection())
+                        .await;
+                }
+                break;
+            }
+            Ok(OfflineFrameType::BandwidthUpgradeNegotiation) => {
+                if let Some(bwu) = v1.bandwidth_upgrade_negotiation {
+                    if bwu.event_type == Some(BwuEventType::LastWriteToPriorChannel as i32) {
+                        if let Some(new_stream) = pending_new_stream.take() {
+                            let safe_frame = make_bwu_safe_to_close();
+                            let _ = send_encrypted_offline(&mut stream, &mut channel, &safe_frame)
+                                .await;
+                            stream = new_stream;
+                            upgraded_to_p2p = true;
+                            info!("Swapped active transport to Direct P2P channel");
+                        }
+                    } else if bwu.event_type == Some(BwuEventType::UpgradePathAvailable as i32) {
+                        if let Some(new_stream) =
+                            handle_upgrade_path_available(&local_endpoint_id, &bwu, cfg).await
+                        {
+                            let last_write = make_bwu_last_write();
+                            let _ = send_encrypted_offline(&mut stream, &mut channel, &last_write)
+                                .await;
+                            stream = new_stream;
+                            upgraded_to_p2p = true;
+                        } else {
+                            let fail_frame = make_bwu_upgrade_failure(bwu.upgrade_path_info);
+                            let _ = send_encrypted_offline(&mut stream, &mut channel, &fail_frame)
+                                .await;
+                        }
+                    }
+                }
+            }
+            Ok(OfflineFrameType::PayloadTransfer) => {
+                let Some(pt) = v1.payload_transfer else { continue };
+                let Some(header) = pt.payload_header else { continue };
+                let Some(chunk) = pt.payload_chunk else { continue };
+                let pid = header.id.unwrap_or(0);
+                let is_last = (chunk.flags.unwrap_or(0) & CHUNK_FLAG_LAST) != 0;
+
+                match PayloadType::try_from(header.r#type.unwrap_or(0)) {
+                    Ok(PayloadType::Bytes) => {
+                        let buf = byte_buffers.entry(pid).or_default();
+                        if let Some(body) = &chunk.body {
+                            buf.extend_from_slice(body);
+                        }
+                        if is_last {
+                            let full = byte_buffers.remove(&pid).unwrap_or_default();
+                            if text_payload_ids.remove(&pid).is_some() {
+                                let text = String::from_utf8_lossy(&full).to_string();
+                                info!("Received text payload ({} chars)", text.len());
+                                completed_texts.push(text);
+                                if files_map.is_empty() && text_payload_ids.is_empty() {
+                                    let _ = send_encrypted_offline(
+                                        &mut stream,
+                                        &mut channel,
+                                        &make_disconnection(),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            } else if let Ok(sframe) = SharingFrame::decode(full.as_slice()) {
+                                if let Some(sv1) = sframe.v1 {
+                                    match SharingFrameType::try_from(sv1.r#type.unwrap_or(0)) {
+                                        Ok(SharingFrameType::PairedKeyEncryption) => {
+                                            // No Google account: reply Unable
+                                            let res = SharingFrame {
+                                                version: Some(SharingVersion::V1 as i32),
+                                                v1: Some(SharingV1Frame {
+                                                    r#type: Some(
+                                                        SharingFrameType::PairedKeyResult as i32,
+                                                    ),
+                                                    paired_key_result: Some(PairedKeyResultFrame {
+                                                        status: Some(
+                                                            PairedKeyResultStatus::Unable as i32,
+                                                        ),
+                                                        os_type: Some(current_os_type()),
+                                                    }),
+                                                    ..Default::default()
+                                                }),
+                                            };
+                                            send_sharing_frame(&mut stream, &mut channel, &res)
+                                                .await?;
+                                        }
+                                        Ok(SharingFrameType::PairedKeyResult) => {
+                                            debug!("Peer PairedKeyResult: {:?}", sv1.paired_key_result);
+                                        }
+                                        Ok(SharingFrameType::Introduction) => {
+                                            if let Some(intro) = sv1.introduction {
+                                                let mut summary_parts = Vec::new();
+                                                for fm in &intro.file_metadata {
+                                                    let name = fm
+                                                        .name
+                                                        .as_deref()
+                                                        .unwrap_or("unnamed.bin");
+                                                    let safe_name = Path::new(name)
+                                                        .file_name()
+                                                        .unwrap_or_else(|| {
+                                                            std::ffi::OsStr::new("unnamed.bin")
+                                                        });
+                                                    let dest = unique_path(out_dir.join(safe_name));
+                                                    let fpid = fm.payload_id.unwrap_or(0);
+                                                    let fsize = fm.size.unwrap_or(0).max(0) as u64;
+                                                    summary_parts.push(format!(
+                                                        "{} ({} bytes)",
+                                                        dest.display(),
+                                                        fsize
+                                                    ));
+                                                    files_map.insert(
+                                                        fpid,
+                                                        IncomingFile {
+                                                            path: dest,
+                                                            file: None,
+                                                            total_size: fsize,
+                                                            received: 0,
+                                                        },
+                                                    );
+                                                }
+                                                for tm in &intro.text_metadata {
+                                                    let tpid = tm.payload_id.unwrap_or(0);
+                                                    let title = tm
+                                                        .text_title
+                                                        .clone()
+                                                        .unwrap_or_else(|| "Text".to_string());
+                                                    summary_parts
+                                                        .push(format!("Text: \"{title}\""));
+                                                    text_payload_ids.insert(tpid, title);
+                                                }
+
+                                                let summary = summary_parts.join(", ");
+                                                let consent_fut = consent_fn(
+                                                    remote_name.clone(),
+                                                    pin_code.clone(),
+                                                    summary,
+                                                );
+                                                tokio::pin!(consent_fut);
+                                                let accept = loop {
+                                                    tokio::select! {
+                                                        accepted = &mut consent_fut => break accepted,
+                                                        frame_res = read_frame(&mut stream) => {
+                                                            let raw_keep = frame_res.context("[stage: inbound waiting for consent]")?;
+                                                            let off = channel.decrypt_frame(&raw_keep)?;
+                                                            let Some(kv1) = off.v1 else { continue };
+                                                            match OfflineFrameType::try_from(kv1.r#type.unwrap_or(0)) {
+                                                                Ok(OfflineFrameType::KeepAlive) => {
+                                                                    if !kv1.keep_alive.and_then(|k| k.ack).unwrap_or(false) {
+                                                                        send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ack()).await?;
+                                                                    }
+                                                                }
+                                                                Ok(OfflineFrameType::Disconnection) => {
+                                                                    bail!("Transfer cancelled by sender while waiting for consent");
+                                                                }
+                                                                Ok(OfflineFrameType::PayloadTransfer) => {
+                                                                    if let Some(pt) = kv1.payload_transfer {
+                                                                        if let (Some(hdr), Some(chk)) = (pt.payload_header, pt.payload_chunk) {
+                                                                            if PayloadType::try_from(hdr.r#type.unwrap_or(0)) == Ok(PayloadType::Bytes) {
+                                                                                let cpid = hdr.id.unwrap_or(0);
+                                                                                let is_c_last = (chk.flags.unwrap_or(0) & CHUNK_FLAG_LAST) != 0;
+                                                                                let cbuf = byte_buffers.entry(cpid).or_default();
+                                                                                if let Some(b) = &chk.body {
+                                                                                    cbuf.extend_from_slice(b);
+                                                                                }
+                                                                                if is_c_last {
+                                                                                    let full_c = byte_buffers.remove(&cpid).unwrap_or_default();
+                                                                                    if let Ok(csf) = SharingFrame::decode(full_c.as_slice()) {
+                                                                                        if csf.v1.and_then(|s| s.r#type) == Some(SharingFrameType::Cancel as i32) {
+                                                                                            bail!("Transfer cancelled by sender while waiting for consent");
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                _ => {}
+                                                            }
+                                                        }
+                                                    }
+                                                };
+                                                let status = if accept {
+                                                    accepted_transfer = true;
+                                                    for inc in files_map.values_mut() {
+                                                        inc.file = Some(
+                                                            File::create(&inc.path).await?,
+                                                        );
+                                                    }
+                                                    SharingResponseStatus::Accept
+                                                } else {
+                                                    SharingResponseStatus::Reject
+                                                };
+                                                let resp = SharingFrame {
+                                                    version: Some(SharingVersion::V1 as i32),
+                                                    v1: Some(SharingV1Frame {
+                                                        r#type: Some(
+                                                            SharingFrameType::Response as i32,
+                                                        ),
+                                                        connection_response: Some(
+                                                            SharingConnectionResponseFrame {
+                                                                status: Some(status as i32),
+                                                            },
+                                                        ),
+                                                        ..Default::default()
+                                                    }),
+                                                };
+                                                send_sharing_frame(&mut stream, &mut channel, &resp)
+                                                    .await?;
+                                                if !accept {
+                                                    bail!("Transfer rejected by user");
+                                                }
+                                            }
+                                        }
+                                        Ok(SharingFrameType::Cancel) => {
+                                            bail!("Transfer cancelled by sender");
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(PayloadType::File) => {
+                        if let Some(inc) = files_map.get_mut(&pid) {
+                            if let (Some(f), Some(body)) = (inc.file.as_mut(), chunk.body.as_ref())
+                            {
+                                let offset = chunk.offset.unwrap_or(0).max(0) as u64;
+                                f.seek(SeekFrom::Start(offset)).await?;
+                                f.write_all(body).await?;
+                                inc.received = inc.received.saturating_add(body.len() as u64);
+                            }
+                            if is_last {
+                                if let Some(mut finished) = files_map.remove(&pid) {
+                                    if let Some(mut f) = finished.file.take() {
+                                        f.flush().await?;
+                                    }
+                                    info!(
+                                        "Saved file {} ({} / {} bytes)",
+                                        finished.path.display(),
+                                        finished.received,
+                                        finished.total_size
+                                    );
+                                    completed_files.push(finished.path);
+                                }
+                                if files_map.is_empty() && text_payload_ids.is_empty() {
+                                    let _ = send_encrypted_offline(
+                                        &mut stream,
+                                        &mut channel,
+                                        &make_disconnection(),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ReceivedTransfer {
+        remote_name,
+        remote_type,
+        pin_code,
+        files: completed_files,
+        texts: completed_texts,
+        upgraded_to_p2p,
+    })
+}
+
+/// Connect to a Quick Share receiver at `addr` and send files or text with no account needed.
+pub async fn run_outbound_session(
+    addr: SocketAddr,
+    payload: OutboundPayload,
+    cfg: &SessionConfig,
+) -> Result<SentTransfer> {
+    run_outbound_session_with_log(addr, payload, cfg, |_| {}).await
+}
+
+/// Connect to a Quick Share receiver at `addr` and stream progress milestones via `log_fn`.
+pub async fn run_outbound_session_with_log<F>(
+    addr: SocketAddr,
+    payload: OutboundPayload,
+    cfg: &SessionConfig,
+    mut log_fn: F,
+) -> Result<SentTransfer>
+where
+    F: FnMut(String),
+{
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("[stage: TCP connect to {addr}]"))?;
+    log_fn(format!("TCP connected to {addr}"));
+    let endpoint_id: String = rand::thread_rng()
+        .sample_iter(&rand::distributions::Alphanumeric)
+        .take(4)
+        .map(char::from)
+        .collect();
+    let endpoint_info = encode_endpoint_info_bytes(cfg.device_type, &cfg.device_name);
+    let advertise_p2p = cfg.prefer_p2p && cfg.os_wifi_connect;
+
+    // 1. Send ConnectionRequestFrame
+    let conn_req = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::ConnectionRequest as i32),
+            connection_request: Some(ConnectionRequestFrame {
+                endpoint_id: Some(endpoint_id.clone()),
+                endpoint_name: Some(cfg.device_name.clone()),
+                handshake_data: None,
+                nonce: Some(rand::thread_rng().r#gen()),
+                mediums: preferred_mediums(advertise_p2p),
+                endpoint_info: Some(endpoint_info),
+                medium_metadata: if advertise_p2p {
+                    Some(build_medium_metadata(true))
+                } else {
+                    None
+                },
+                keep_alive_interval_millis: Some(5000),
+                keep_alive_timeout_millis: Some(30000),
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &conn_req.encode_to_vec())
+        .await
+        .context("[stage: send ConnectionRequest]")?;
+
+    // 2. UKEY2 Client handshake
+    let (client_hs, client_init) = Ukey2ClientHandshake::start()?;
+    write_frame(&mut stream, &client_init)
+        .await
+        .context("[stage: send UKEY2 ClientInit]")?;
+
+    let server_init = read_frame(&mut stream)
+        .await
+        .context("[stage: read UKEY2 ServerInit]")?;
+    let (client_finish, mut channel) = client_hs
+        .finish(&server_init)
+        .context("[stage: verify UKEY2 ServerInit]")?;
+    write_frame(&mut stream, &client_finish)
+        .await
+        .context("[stage: send UKEY2 ClientFinish]")?;
+    let pin_code = channel.pin_code.clone();
+    info!("UKEY2 established | PIN: {pin_code}");
+    log_fn(format!("UKEY2 encrypted [PIN {pin_code}]"));
+
+    // 3. Exchange ConnectionResponse(ACCEPT)
+    let our_resp = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::ConnectionResponse as i32),
+            connection_response: Some(ConnectionResponseFrame {
+                status: Some(0),
+                response: Some(ResponseStatus::Accept as i32),
+                os_info: Some(OsInfo {
+                    r#type: Some(current_os_type()),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &our_resp.encode_to_vec())
+        .await
+        .context("[stage: send ConnectionResponse]")?;
+
+    let peer_resp_bytes = read_frame(&mut stream)
+        .await
+        .context("[stage: read peer ConnectionResponse]")?;
+    let peer_resp = OfflineFrame::decode(peer_resp_bytes.as_slice())
+        .context("[stage: decode peer ConnectionResponse]")?;
+    let peer_accepted = peer_resp
+        .v1
+        .as_ref()
+        .and_then(|v| v.connection_response.as_ref())
+        .map(|r| {
+            r.response == Some(ResponseStatus::Accept as i32)
+                || (r.response.is_none() && r.status.unwrap_or(0) == 0)
+        })
+        .unwrap_or(false);
+    if !peer_accepted {
+        bail!("[stage: ConnectionResponse] Receiver rejected Nearby Connection");
+    }
+
+    // 4. Send PairedKeyEncryption (no Google account)
+    let mut hash = [0u8; 6];
+    let mut sig = [0u8; 72];
+    rand::thread_rng().fill_bytes(&mut hash);
+    rand::thread_rng().fill_bytes(&mut sig);
+    let paired_enc = SharingFrame {
+        version: Some(SharingVersion::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(SharingFrameType::PairedKeyEncryption as i32),
+            paired_key_encryption: Some(PairedKeyEncryptionFrame {
+                secret_id_hash: Some(hash.to_vec()),
+                signed_data: Some(sig.to_vec()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    send_sharing_frame(&mut stream, &mut channel, &paired_enc)
+        .await
+        .context("[stage: send PairedKeyEncryption]")?;
+
+    // 5. Wait for peer's PairedKeyEncryption AND PairedKeyResult (in any order) + optional BWU
+    let mut upgraded_to_p2p = false;
+    let mut pending_new_stream: Option<TcpStream> = None;
+    let mut byte_buffers: HashMap<i64, Vec<u8>> = HashMap::new();
+    let mut got_peer_paired_enc = false;
+    let mut got_peer_paired_res = false;
+    while !got_peer_paired_enc || !got_peer_paired_res || pending_new_stream.is_some() {
+        let raw = read_frame(&mut stream)
+            .await
+            .context("[stage: PairedKey handshake]")?;
+        let offline = channel
+            .decrypt_frame(&raw)
+            .context("[stage: decrypt PairedKey frame]")?;
+        let Some(v1) = offline.v1 else { continue };
+        match OfflineFrameType::try_from(v1.r#type.unwrap_or(0)) {
+            Ok(OfflineFrameType::KeepAlive) => {
+                if !v1.keep_alive.and_then(|k| k.ack).unwrap_or(false) {
+                    send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ack())
+                        .await?;
+                }
+            }
+            Ok(OfflineFrameType::Disconnection) => {
+                bail!("[stage: PairedKey] Peer disconnected");
+            }
+            Ok(OfflineFrameType::BandwidthUpgradeNegotiation) => {
+                if let Some(bwu) = v1.bandwidth_upgrade_negotiation {
+                    if bwu.event_type == Some(BwuEventType::UpgradePathAvailable as i32) {
+                        if let Some(new_stream) =
+                            handle_upgrade_path_available(&endpoint_id, &bwu, cfg).await
+                        {
+                            let _ = send_encrypted_offline(
+                                &mut stream,
+                                &mut channel,
+                                &make_bwu_last_write(),
+                            )
+                            .await;
+                            pending_new_stream = Some(new_stream);
+                        } else {
+                            let _ = send_encrypted_offline(
+                                &mut stream,
+                                &mut channel,
+                                &make_bwu_upgrade_failure(bwu.upgrade_path_info),
+                            )
+                            .await;
+                        }
+                    } else if bwu.event_type == Some(BwuEventType::SafeToClosePriorChannel as i32)
+                    {
+                        if let Some(new_stream) = pending_new_stream.take() {
+                            stream = new_stream;
+                            upgraded_to_p2p = true;
+                        }
+                    }
+                }
+            }
+            Ok(OfflineFrameType::PayloadTransfer) => {
+                let Some(pt) = v1.payload_transfer else { continue };
+                let Some(header) = pt.payload_header else { continue };
+                let Some(chunk) = pt.payload_chunk else { continue };
+                let pid = header.id.unwrap_or(0);
+                let is_last = (chunk.flags.unwrap_or(0) & CHUNK_FLAG_LAST) != 0;
+                let buf = byte_buffers.entry(pid).or_default();
+                if let Some(body) = &chunk.body {
+                    buf.extend_from_slice(body);
+                }
+                if is_last {
+                    let full = byte_buffers.remove(&pid).unwrap_or_default();
+                    if let Ok(sf) = SharingFrame::decode(full.as_slice()) {
+                        if let Some(sv1) = sf.v1 {
+                            match SharingFrameType::try_from(sv1.r#type.unwrap_or(0)) {
+                                Ok(SharingFrameType::PairedKeyEncryption) => {
+                                    got_peer_paired_enc = true;
+                                    let res = SharingFrame {
+                                        version: Some(SharingVersion::V1 as i32),
+                                        v1: Some(SharingV1Frame {
+                                            r#type: Some(SharingFrameType::PairedKeyResult as i32),
+                                            paired_key_result: Some(PairedKeyResultFrame {
+                                                status: Some(PairedKeyResultStatus::Unable as i32),
+                                                os_type: Some(current_os_type()),
+                                            }),
+                                            ..Default::default()
+                                        }),
+                                    };
+                                    send_sharing_frame(&mut stream, &mut channel, &res)
+                                        .await
+                                        .context("[stage: send PairedKeyResult]")?;
+                                }
+                                Ok(SharingFrameType::PairedKeyResult) => {
+                                    got_peer_paired_res = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    log_fn("PairedKey handshake OK".to_string());
+
+    // 6. Send IntroductionFrame
+    let mut file_entries: Vec<(i64, PathBuf, u64)> = Vec::new();
+    let mut text_entry: Option<(i64, String)> = None;
+    let intro = match payload {
+        OutboundPayload::Files(paths) => {
+            let mut metas = Vec::with_capacity(paths.len());
+            for path in paths {
+                let meta = fs::metadata(&path)
+                    .await
+                    .with_context(|| format!("stat {}", path.display()))?;
+                let size = meta.len();
+                let pid: i64 = rand::thread_rng().r#gen();
+                let meta_id: i64 = rand::thread_rng().r#gen();
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file.bin".to_string());
+                let mime = mime_guess::from_path(&path)
+                    .first_or_octet_stream()
+                    .essence_str()
+                    .to_string();
+                let ftype = if mime.starts_with("image/") {
+                    FileType::Image
+                } else if mime.starts_with("video/") {
+                    FileType::Video
+                } else if mime.starts_with("audio/") {
+                    FileType::Audio
+                } else {
+                    FileType::Document
+                };
+                metas.push(FileMetadata {
+                    name: Some(name),
+                    r#type: Some(ftype as i32),
+                    payload_id: Some(pid),
+                    size: Some(size as i64),
+                    mime_type: Some(mime),
+                    id: Some(meta_id),
+                    parent_folder: None,
+                });
+                file_entries.push((pid, path, size));
+            }
+            IntroductionFrame {
+                file_metadata: metas,
+                start_transfer: None,
+                ..Default::default()
+            }
+        }
+        OutboundPayload::Text(text) => {
+            let pid: i64 = rand::thread_rng().r#gen();
+            let meta_id: i64 = rand::thread_rng().r#gen();
+            let preview: String = text.chars().take(64).collect();
+            let ttype = if text.starts_with("http://") || text.starts_with("https://") {
+                TextType::Url
+            } else {
+                TextType::Text
+            };
+            let len = text.len() as i64;
+            text_entry = Some((pid, text));
+            IntroductionFrame {
+                text_metadata: vec![TextMetadata {
+                    text_title: Some(preview),
+                    r#type: Some(ttype as i32),
+                    payload_id: Some(pid),
+                    size: Some(len),
+                    id: Some(meta_id),
+                }],
+                start_transfer: None,
+                ..Default::default()
+            }
+        }
+    };
+
+    let intro_sharing = SharingFrame {
+        version: Some(SharingVersion::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(SharingFrameType::Introduction as i32),
+            introduction: Some(intro),
+            ..Default::default()
+        }),
+    };
+    send_sharing_frame(&mut stream, &mut channel, &intro_sharing)
+        .await
+        .context("[stage: send IntroductionFrame]")?;
+    log_fn("Introduction sent — waiting for receiver to Accept...".to_string());
+
+    // 7. Wait for receiver's SharingConnectionResponseFrame(Accept)
+    let mut accepted = false;
+    while !accepted || pending_new_stream.is_some() {
+        let raw = read_frame(&mut stream)
+            .await
+            .context("[stage: waiting for receiver Accept]")?;
+        let offline = channel
+            .decrypt_frame(&raw)
+            .context("[stage: decrypt Accept response]")?;
+        let Some(v1) = offline.v1 else { continue };
+        match OfflineFrameType::try_from(v1.r#type.unwrap_or(0)) {
+            Ok(OfflineFrameType::KeepAlive) => {
+                if !v1.keep_alive.and_then(|k| k.ack).unwrap_or(false) {
+                    send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ack())
+                        .await?;
+                }
+            }
+            Ok(OfflineFrameType::Disconnection) => {
+                bail!("[stage: waiting for Accept] Peer disconnected");
+            }
+            Ok(OfflineFrameType::BandwidthUpgradeNegotiation) => {
+                if let Some(bwu) = v1.bandwidth_upgrade_negotiation {
+                    if bwu.event_type == Some(BwuEventType::UpgradePathAvailable as i32) {
+                        if let Some(new_stream) =
+                            handle_upgrade_path_available(&endpoint_id, &bwu, cfg).await
+                        {
+                            let _ = send_encrypted_offline(
+                                &mut stream,
+                                &mut channel,
+                                &make_bwu_last_write(),
+                            )
+                            .await;
+                            pending_new_stream = Some(new_stream);
+                        } else {
+                            let _ = send_encrypted_offline(
+                                &mut stream,
+                                &mut channel,
+                                &make_bwu_upgrade_failure(bwu.upgrade_path_info),
+                            )
+                            .await;
+                        }
+                    } else if bwu.event_type == Some(BwuEventType::SafeToClosePriorChannel as i32)
+                    {
+                        if let Some(new_stream) = pending_new_stream.take() {
+                            stream = new_stream;
+                            upgraded_to_p2p = true;
+                        }
+                    }
+                }
+            }
+            Ok(OfflineFrameType::PayloadTransfer) => {
+                let Some(pt) = v1.payload_transfer else { continue };
+                let Some(header) = pt.payload_header else { continue };
+                let Some(chunk) = pt.payload_chunk else { continue };
+                let pid = header.id.unwrap_or(0);
+                let is_last = (chunk.flags.unwrap_or(0) & CHUNK_FLAG_LAST) != 0;
+                let buf = byte_buffers.entry(pid).or_default();
+                if let Some(body) = &chunk.body {
+                    buf.extend_from_slice(body);
+                }
+                if is_last {
+                    let full = byte_buffers.remove(&pid).unwrap_or_default();
+                    if let Ok(sf) = SharingFrame::decode(full.as_slice()) {
+                        if let Some(sv1) = sf.v1 {
+                            if sv1.r#type == Some(SharingFrameType::Response as i32) {
+                                let status = sv1
+                                    .connection_response
+                                    .and_then(|r| r.status)
+                                    .unwrap_or(0);
+                                if status == SharingResponseStatus::Accept as i32 {
+                                    accepted = true;
+                                } else {
+                                    bail!(
+                                        "[stage: receiver response] Declined transfer (status={status})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    log_fn("Receiver accepted — streaming payload...".to_string());
+
+    // 8. Stream file or text payloads
+    let mut bytes_sent: u64 = 0;
+    for (pid, path, size) in file_entries {
+        let mut f = File::open(&path).await?;
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file.bin".to_string());
+        let header = PayloadHeader {
+            id: Some(pid),
+            r#type: Some(PayloadType::File as i32),
+            total_size: Some(size as i64),
+            is_sensitive: Some(false),
+            file_name: Some(fname),
+            ..Default::default()
+        };
+
+        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+        let mut offset: u64 = 0;
+        loop {
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                let last_frame = OfflineFrame {
+                    version: Some(OfflineVersion::V1 as i32),
+                    v1: Some(OfflineV1Frame {
+                        r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                        payload_transfer: Some(PayloadTransferFrame {
+                            packet_type: Some(PacketType::Data as i32),
+                            payload_header: Some(header.clone()),
+                            payload_chunk: Some(PayloadChunk {
+                                flags: Some(CHUNK_FLAG_LAST),
+                                offset: Some(offset as i64),
+                                body: Some(Vec::new()),
+                                index: None,
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                };
+                send_encrypted_offline(&mut stream, &mut channel, &last_frame)
+                    .await
+                    .context("[stage: send file LAST_CHUNK]")?;
+                break;
+            }
+            let data_frame = OfflineFrame {
+                version: Some(OfflineVersion::V1 as i32),
+                v1: Some(OfflineV1Frame {
+                    r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PacketType::Data as i32),
+                        payload_header: Some(header.clone()),
+                        payload_chunk: Some(PayloadChunk {
+                            flags: Some(0),
+                            offset: Some(offset as i64),
+                            body: Some(buf[..n].to_vec()),
+                            index: None,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            send_encrypted_offline(&mut stream, &mut channel, &data_frame)
+                .await
+                .context("[stage: send file chunk]")?;
+            offset += n as u64;
+            bytes_sent += n as u64;
+        }
+    }
+
+    if let Some((pid, text)) = text_entry {
+        let raw = text.into_bytes();
+        let total = raw.len() as i64;
+        let header = PayloadHeader {
+            id: Some(pid),
+            r#type: Some(PayloadType::Bytes as i32),
+            total_size: Some(total),
+            is_sensitive: Some(false),
+            ..Default::default()
+        };
+        let frame = OfflineFrame {
+            version: Some(OfflineVersion::V1 as i32),
+            v1: Some(OfflineV1Frame {
+                r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::Data as i32),
+                    payload_header: Some(header.clone()),
+                    payload_chunk: Some(PayloadChunk {
+                        flags: Some(0),
+                        offset: Some(0),
+                        body: Some(raw),
+                        index: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        send_encrypted_offline(&mut stream, &mut channel, &frame)
+            .await
+            .context("[stage: send text payload]")?;
+        let last = OfflineFrame {
+            version: Some(OfflineVersion::V1 as i32),
+            v1: Some(OfflineV1Frame {
+                r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::Data as i32),
+                    payload_header: Some(header),
+                    payload_chunk: Some(PayloadChunk {
+                        flags: Some(CHUNK_FLAG_LAST),
+                        offset: Some(total),
+                        body: Some(Vec::new()),
+                        index: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        send_encrypted_offline(&mut stream, &mut channel, &last)
+            .await
+            .context("[stage: send text LAST_CHUNK]")?;
+        bytes_sent += total as u64;
+    }
+
+    // Wait up to 10s for receiver to finish processing & send Disconnection (or close cleanly)
+    let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = disconnect_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = send_encrypted_offline(&mut stream, &mut channel, &make_disconnection()).await;
+            break;
+        }
+        match tokio::time::timeout(remaining, read_frame(&mut stream)).await {
+            Ok(Ok(raw)) => {
+                if let Ok(offline) = channel.decrypt_frame(&raw) {
+                    if let Some(v1) = offline.v1 {
+                        match OfflineFrameType::try_from(v1.r#type.unwrap_or(0)) {
+                            Ok(OfflineFrameType::KeepAlive) => {
+                                if !v1.keep_alive.and_then(|k| k.ack).unwrap_or(false) {
+                                    let _ = send_encrypted_offline(
+                                        &mut stream,
+                                        &mut channel,
+                                        &make_keepalive_ack(),
+                                    )
+                                    .await;
+                                }
+                            }
+                            Ok(OfflineFrameType::Disconnection) => {
+                                let _ = send_encrypted_offline(
+                                    &mut stream,
+                                    &mut channel,
+                                    &make_disconnection(),
+                                )
+                                .await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Err(_)) => {
+                // Receiver closed socket cleanly after receiving all files.
+                break;
+            }
+            Err(_) => {
+                let _ =
+                    send_encrypted_offline(&mut stream, &mut channel, &make_disconnection()).await;
+                break;
+            }
+        }
+    }
+
+    Ok(SentTransfer {
+        remote_name: addr.to_string(),
+        pin_code,
+        bytes_sent,
+        upgraded_to_p2p,
+    })
+}
+
+async fn handle_upgrade_path_available(
+    endpoint_id: &str,
+    bwu: &BandwidthUpgradeNegotiationFrame,
+    cfg: &SessionConfig,
+) -> Option<TcpStream> {
+    let info = bwu.upgrade_path_info.as_ref()?;
+    let cand = extract_upgrade_candidate(info)?;
+
+    if cfg.os_wifi_connect {
+        if let (Some(ssid), Some(pass)) = (cand.ssid.as_deref(), cand.password.as_deref()) {
+            let _ = try_join_p2p_wifi(ssid, pass).await;
+        }
+    }
+
+    for addr in cand.addrs {
+        if let Ok(Ok(mut new_stream)) =
+            tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await
+        {
+            let intro = OfflineFrame {
+                version: Some(OfflineVersion::V1 as i32),
+                v1: Some(OfflineV1Frame {
+                    r#type: Some(OfflineFrameType::BandwidthUpgradeNegotiation as i32),
+                    bandwidth_upgrade_negotiation: Some(BandwidthUpgradeNegotiationFrame {
+                        event_type: Some(BwuEventType::ClientIntroduction as i32),
+                        client_introduction: Some(ClientIntroduction {
+                            endpoint_id: Some(endpoint_id.to_string()),
+                            supports_disabling_encryption: Some(false),
+                            last_endpoint_id: None,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            if write_frame(&mut new_stream, &intro.encode_to_vec())
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            if info.supports_client_introduction_ack.unwrap_or(false) {
+                let Ok(Ok(ack_raw)) =
+                    tokio::time::timeout(Duration::from_secs(3), read_frame(&mut new_stream)).await
+                else {
+                    continue;
+                };
+                if OfflineFrame::decode(ack_raw.as_slice()).is_err() {
+                    continue;
+                }
+            }
+            info!("Upgraded transport to {addr} (tier={:?})", classify_ip(addr.ip()));
+            return Some(new_stream);
+        }
+    }
+    warn!("BWU upgrade candidates unreachable, staying on prior channel");
+    None
+}
+
+fn unique_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for i in 1..10_000 {
+        let name = match &ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path
+}

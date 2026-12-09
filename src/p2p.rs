@@ -1,0 +1,333 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use if_addrs::IfAddr;
+use tracing::{info, warn};
+
+use crate::proto::offline::{
+    BandwidthUpgradeNegotiationFrame, BwuEventType, Medium, MediumMetadata, MediumRole,
+    ServiceAddress, UpgradePathInfo, WifiDirectAuthType, WifiLanSocket,
+};
+
+/// Transport priority tier. Lower enum variant = higher preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TransportTier {
+    /// Wi-Fi Direct / SoftAP / Direct P2P subnet (e.g. 192.168.49.x, 192.168.137.x, 169.254.x.x).
+    DirectP2p = 0,
+    /// Standard local Wi-Fi / Ethernet LAN.
+    WifiLan = 1,
+    /// Loopback / other.
+    Other = 2,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalInterface {
+    pub name: String,
+    pub ip: Ipv4Addr,
+    pub tier: TransportTier,
+}
+
+/// Classify an IPv4 address (and optional OS interface name) into Direct P2P vs Wi-Fi LAN.
+pub fn classify_iface(name: &str, ip: Ipv4Addr) -> TransportTier {
+    if ip.is_loopback() || ip.is_link_local() {
+        return TransportTier::Other;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("direct")
+        || lower.contains("p2p")
+        || lower.contains("hotspot")
+        || lower.contains("local area connection*")
+    {
+        return TransportTier::DirectP2p;
+    }
+    classify_ip(IpAddr::V4(ip))
+}
+
+/// Classify an IP address by subnet into Direct P2P vs Wi-Fi LAN.
+pub fn classify_ip(ip: IpAddr) -> TransportTier {
+    let IpAddr::V4(v4) = ip else {
+        return TransportTier::WifiLan;
+    };
+    let o = v4.octets();
+    if v4.is_loopback() || v4.is_link_local() {
+        return TransportTier::Other;
+    }
+    // Android Wi-Fi Direct GO (192.168.49.0/24) or Windows Mobile Hotspot / SoftAP (192.168.137.0/24).
+    if o[0] == 192 && o[1] == 168 && (o[2] == 49 || o[2] == 137) {
+        return TransportTier::DirectP2p;
+    }
+    TransportTier::WifiLan
+}
+
+/// Enumerate all active, non-loopback, non-APIPA IPv4 interfaces sorted with Direct P2P first.
+pub fn list_local_interfaces() -> Vec<LocalInterface> {
+    let mut out: Vec<LocalInterface> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|iface| match iface.addr {
+            IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() => {
+                Some(LocalInterface {
+                    tier: classify_iface(&iface.name, v4.ip),
+                    name: iface.name,
+                    ip: v4.ip,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort_by_key(|i| i.tier);
+    out
+}
+
+/// Pick the highest-priority local IPv4 interface (Direct P2P preferred over LAN).
+pub fn preferred_local_ip() -> Option<LocalInterface> {
+    list_local_interfaces().into_iter().next()
+}
+
+/// Preferred mediums advertised in `ConnectionRequestFrame`, ordered by P2P priority.
+pub fn preferred_mediums(prefer_p2p: bool) -> Vec<i32> {
+    if prefer_p2p {
+        vec![
+            Medium::WifiDirect as i32,
+            Medium::WifiHotspot as i32,
+            Medium::WifiLan as i32,
+        ]
+    } else {
+        vec![Medium::WifiLan as i32]
+    }
+}
+
+/// Build `MediumMetadata` advertising P2P capabilities and best local IP.
+pub fn build_medium_metadata(prefer_p2p: bool) -> MediumMetadata {
+    let best_ip = preferred_local_ip().map(|i| i.ip.octets().to_vec());
+    MediumMetadata {
+        supports_5_ghz: Some(true),
+        ip_address: best_ip,
+        supports_6_ghz: Some(false),
+        ap_frequency: Some(5180),
+        medium_role: Some(MediumRole {
+            support_wifi_direct_group_owner: Some(prefer_p2p),
+            support_wifi_direct_group_client: Some(prefer_p2p),
+            support_wifi_hotspot_host: Some(prefer_p2p),
+            support_wifi_hotspot_client: Some(prefer_p2p),
+        }),
+        supported_wifi_direct_auth_types: if prefer_p2p {
+            vec![
+                WifiDirectAuthType::WifiDirectWithDeviceName as i32,
+                WifiDirectAuthType::WifiDirectWithPassword as i32,
+            ]
+        } else {
+            vec![]
+        },
+        ..Default::default()
+    }
+}
+
+/// Build an `UPGRADE_PATH_AVAILABLE` BWU frame pointing to a direct IPv4 socket (e.g. active P2P interface).
+pub fn build_p2p_socket_upgrade_frame(ip: Ipv4Addr, port: u16) -> BandwidthUpgradeNegotiationFrame {
+    let addr = ServiceAddress {
+        ip_address: Some(ip.octets().to_vec()),
+        port: Some(port as i32),
+    };
+    BandwidthUpgradeNegotiationFrame {
+        event_type: Some(BwuEventType::UpgradePathAvailable as i32),
+        upgrade_path_info: Some(UpgradePathInfo {
+            medium: Some(Medium::WifiLan as i32),
+            wifi_lan_socket: Some(WifiLanSocket {
+                ip_address: Some(ip.octets().to_vec()),
+                wifi_port: Some(port as i32),
+                address_candidates: vec![addr],
+            }),
+            supports_disabling_encryption: Some(false),
+            supports_client_introduction_ack: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Extract ordered `(SocketAddr, optional_ssid, optional_password)` upgrade candidates from `UpgradePathInfo`.
+#[derive(Debug, Clone)]
+pub struct UpgradeCandidate {
+    pub medium: i32,
+    pub addrs: Vec<SocketAddr>,
+    pub ssid: Option<String>,
+    pub password: Option<String>,
+}
+
+pub fn extract_upgrade_candidate(info: &UpgradePathInfo) -> Option<UpgradeCandidate> {
+    let medium = info.medium.unwrap_or(Medium::UnknownMedium as i32);
+    if let Some(wd) = &info.wifi_direct_credentials {
+        let mut addrs = Vec::new();
+        if let (Some(gw), Some(port)) = (&wd.gateway, wd.port) {
+            if let Ok(ip) = gw.parse::<IpAddr>() {
+                addrs.push(SocketAddr::new(ip, port as u16));
+            }
+        }
+        return Some(UpgradeCandidate {
+            medium,
+            addrs,
+            ssid: wd.ssid.clone(),
+            password: wd.password.clone(),
+        });
+    }
+    if let Some(hs) = &info.wifi_hotspot_credentials {
+        let mut addrs = parse_service_addresses(&hs.address_candidates);
+        if let (Some(gw), Some(port)) = (&hs.gateway, hs.port) {
+            if let Ok(ip) = gw.parse::<IpAddr>() {
+                let sa = SocketAddr::new(ip, port as u16);
+                if !addrs.contains(&sa) {
+                    addrs.push(sa);
+                }
+            }
+        }
+        return Some(UpgradeCandidate {
+            medium,
+            addrs,
+            ssid: hs.ssid.clone(),
+            password: hs.password.clone(),
+        });
+    }
+    if let Some(lan) = &info.wifi_lan_socket {
+        let mut addrs = parse_service_addresses(&lan.address_candidates);
+        if let (Some(ip_bytes), Some(port)) = (&lan.ip_address, lan.wifi_port) {
+            if let Some(ip) = bytes_to_ip(ip_bytes) {
+                let sa = SocketAddr::new(ip, port as u16);
+                if !addrs.contains(&sa) {
+                    addrs.push(sa);
+                }
+            }
+        }
+        addrs.sort_by_key(|a| classify_ip(a.ip()));
+        return Some(UpgradeCandidate {
+            medium,
+            addrs,
+            ssid: None,
+            password: None,
+        });
+    }
+    None
+}
+
+fn parse_service_addresses(candidates: &[ServiceAddress]) -> Vec<SocketAddr> {
+    candidates
+        .iter()
+        .filter_map(|c| {
+            let ip = bytes_to_ip(c.ip_address.as_deref()?)?;
+            let port = c.port? as u16;
+            Some(SocketAddr::new(ip, port))
+        })
+        .collect()
+}
+
+fn bytes_to_ip(bytes: &[u8]) -> Option<IpAddr> {
+    match bytes.len() {
+        4 => Some(IpAddr::V4(Ipv4Addr::new(
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ))),
+        16 => {
+            let arr: [u8; 16] = bytes.try_into().ok()?;
+            Some(IpAddr::V6(arr.into()))
+        }
+        _ => None,
+    }
+}
+
+/// Best-effort OS Wi-Fi SoftAP/Direct join helper (Windows `netsh wlan` / Linux `nmcli`).
+/// Only invoked if `--os-wifi-connect` is explicitly enabled and SSID/password are provided.
+pub async fn try_join_p2p_wifi(ssid: &str, password: &str) -> bool {
+    info!("Attempting OS Wi-Fi P2P association to SSID '{ssid}'");
+    #[cfg(target_os = "windows")]
+    {
+        let profile_xml = format!(
+            r#"<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <name>{ssid}</name>
+  <SSIDConfig><SSID><name>{ssid}</name></SSID></SSIDConfig>
+  <connectionType>ESS</connectionType>
+  <connectionMode>manual</connectionMode>
+  <MSM><security>
+    <authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>
+    <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{password}</keyMaterial></sharedKey>
+  </security></MSM>
+</WLANProfile>"#
+        );
+        let tmp = std::env::temp_dir().join("quickshare_p2p_profile.xml");
+        if std::fs::write(&tmp, profile_xml).is_err() {
+            return false;
+        }
+        let add = tokio::process::Command::new("netsh")
+            .args(["wlan", "add", "profile", &format!("filename={}", tmp.display())])
+            .output()
+            .await;
+        let _ = std::fs::remove_file(&tmp);
+        if !add.map(|o| o.status.success()).unwrap_or(false) {
+            warn!("netsh wlan add profile failed");
+            return false;
+        }
+        let conn = tokio::process::Command::new("netsh")
+            .args(["wlan", "connect", &format!("name={ssid}")])
+            .output()
+            .await;
+        return conn.map(|o| o.status.success()).unwrap_or(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = tokio::process::Command::new("nmcli")
+            .args(["device", "wifi", "connect", ssid, "password", password])
+            .output()
+            .await;
+        return out.map(|o| o.status.success()).unwrap_or(false);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (ssid, password);
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2p_subnet_outranks_lan() {
+        let p2p = classify_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 49, 1)));
+        let softap = classify_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 137, 1)));
+        let apipa = classify_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 10, 5)));
+        let lan = classify_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+
+        assert_eq!(p2p, TransportTier::DirectP2p);
+        assert_eq!(softap, TransportTier::DirectP2p);
+        assert_eq!(apipa, TransportTier::Other);
+        assert_eq!(lan, TransportTier::WifiLan);
+        assert!(p2p < lan);
+        assert!(lan < apipa);
+    }
+
+    #[test]
+    fn extract_bwu_candidates_orders_p2p_first() {
+        let info = UpgradePathInfo {
+            medium: Some(Medium::WifiLan as i32),
+            wifi_lan_socket: Some(WifiLanSocket {
+                ip_address: Some(vec![192, 168, 1, 20]),
+                wifi_port: Some(9000),
+                address_candidates: vec![
+                    ServiceAddress {
+                        ip_address: Some(vec![192, 168, 1, 20]),
+                        port: Some(9000),
+                    },
+                    ServiceAddress {
+                        ip_address: Some(vec![192, 168, 49, 1]),
+                        port: Some(9000),
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let cand = extract_upgrade_candidate(&info).unwrap();
+        assert_eq!(
+            cand.addrs[0],
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 49, 1)), 9000)
+        );
+    }
+}
