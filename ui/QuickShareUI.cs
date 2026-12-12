@@ -42,22 +42,29 @@ namespace QuickShareUI
             bool createdNew;
             _singleInstanceMutex = new Mutex(true, MutexName, out createdNew);
             bool startHidden = false;
+            var sendFiles = new List<string>();
             foreach (string a in args)
             {
                 if (a == "--background" || a == "--hidden") startHidden = true;
+                else if (a == "--send") continue;
+                else if (!a.StartsWith("--") && File.Exists(a)) sendFiles.Add(Path.GetFullPath(a));
             }
 
             if (!createdNew)
             {
-                if (!startHidden)
+                if (sendFiles.Count > 0 || !startHidden)
                 {
                     try
                     {
                         using (var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out))
                         {
-                            client.Connect(400);
-                            byte[] msg = Encoding.UTF8.GetBytes("SHOW");
+                            client.Connect(600);
+                            string payload = sendFiles.Count > 0
+                                ? "SEND\n" + string.Join("\n", sendFiles)
+                                : "SHOW";
+                            byte[] msg = Encoding.UTF8.GetBytes(payload);
                             client.Write(msg, 0, msg.Length);
+                            client.Flush();
                         }
                     }
                     catch { }
@@ -67,7 +74,7 @@ namespace QuickShareUI
 
             var app = new Application();
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            var win = new MainWindow(startHidden, PipeName);
+            var win = new MainWindow(startHidden, PipeName, sendFiles.ToArray());
             if (!startHidden) win.Show();
             app.Run();
             }
@@ -85,6 +92,7 @@ namespace QuickShareUI
 
         private readonly string _pipeName;
         private readonly bool _startHidden;
+        private readonly string[] _initialSendFiles;
         private Process _daemonProc;
         private int _port;
         private string _token = "";
@@ -214,10 +222,11 @@ namespace QuickShareUI
         private Dictionary<string, object> _lastState;
         private bool _updatingSwitches = false;
 
-        public MainWindow(bool startHidden, string pipeName)
+        public MainWindow(bool startHidden, string pipeName, string[] initialSendFiles)
         {
             _startHidden = startHidden;
             _pipeName = pipeName;
+            _initialSendFiles = initialSendFiles ?? new string[0];
 
             Title = "QuickShare RS";
             Width = 1040;
@@ -352,6 +361,41 @@ namespace QuickShareUI
             }
             var menu = new Forms.ContextMenuStrip();
             menu.Items.Add("Open QuickShare RS", null, (s, e) => Dispatcher.Invoke(BringToFront));
+            menu.Items.Add("Send Files…", null, (s, e) => Dispatcher.Invoke(async () =>
+            {
+                BringToFront();
+                SelectTab(1);
+                var dlg = new Forms.OpenFileDialog { Multiselect = true, Title = "Select files to share" };
+                if (dlg.ShowDialog() == Forms.DialogResult.OK)
+                {
+                    await AddFilesAsync(dlg.FileNames);
+                    await ApiPostAsync("/api/scan", "");
+                }
+            }));
+            menu.Items.Add("Send Clipboard Text", null, (s, e) => Dispatcher.Invoke(async () =>
+            {
+                BringToFront();
+                SelectTab(1);
+                try
+                {
+                    if (Clipboard.ContainsText())
+                    {
+                        string clip = Clipboard.GetText();
+                        if (!string.IsNullOrWhiteSpace(clip))
+                        {
+                            _textInputBox.Text = clip;
+                            await ApiPostAsync("/api/scan", "");
+                            ShowToast("Clipboard text ready to send", false);
+                        }
+                    }
+                    else
+                    {
+                        ShowToast("Clipboard does not contain text", true);
+                    }
+                }
+                catch { }
+            }));
+            menu.Items.Add(new Forms.ToolStripSeparator());
             menu.Items.Add("Pause / Resume Receiver", null, async (s, e) => await ToggleReceiverAsync());
             menu.Items.Add("Open Downloads", null, (s, e) => OpenDownloads());
             menu.Items.Add(new Forms.ToolStripSeparator());
@@ -387,7 +431,35 @@ namespace QuickShareUI
                         using (var srv = new NamedPipeServerStream(_pipeName, PipeDirection.In))
                         {
                             srv.WaitForConnection();
-                            Dispatcher.Invoke(BringToFront);
+                            string msg = "";
+                            using (var sr = new StreamReader(srv, Encoding.UTF8))
+                            {
+                                msg = sr.ReadToEnd();
+                            }
+                            if (msg.StartsWith("SEND\n"))
+                            {
+                                var paths = new List<string>();
+                                foreach (string line in msg.Substring(5).Split('\n'))
+                                {
+                                    string p = line.Trim();
+                                    if (!string.IsNullOrEmpty(p)) paths.Add(p);
+                                }
+                                Dispatcher.Invoke(async () =>
+                                {
+                                    BringToFront();
+                                    SelectTab(1);
+                                    if (paths.Count > 0)
+                                    {
+                                        await AddFilesAsync(paths.ToArray());
+                                        var peers = _lastState != null ? _lastState["peers"] as System.Collections.ArrayList : null;
+                                        if (peers == null || peers.Count == 0) await ApiPostAsync("/api/scan", "");
+                                    }
+                                });
+                            }
+                            else
+                            {
+                                Dispatcher.Invoke(BringToFront);
+                            }
                         }
                     }
                     catch { Thread.Sleep(200); }
@@ -446,7 +518,16 @@ namespace QuickShareUI
 
                 if (_port > 0)
                 {
-                    Dispatcher.Invoke(async () => await RefreshStateAsync());
+                    Dispatcher.Invoke(async () =>
+                    {
+                        await RefreshStateAsync();
+                        if (_initialSendFiles.Length > 0)
+                        {
+                            SelectTab(1);
+                            await AddFilesAsync(_initialSendFiles);
+                            await ApiPostAsync("/api/scan", "");
+                        }
+                    });
                     ListenSseLoop();
                 }
                 else
