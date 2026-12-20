@@ -820,7 +820,7 @@ namespace QuickShareUI
 
             // Peers
             _scanBtn.IsEnabled = !scanning;
-            _scanBtn.Content = scanning ? "Scanning…" : "Scan (4s)";
+            _scanBtn.Content = scanning ? "Scanning…" : "Scan";
             var peers = st["peers"] as System.Collections.ArrayList;
             if (string.IsNullOrWhiteSpace(_targetInputBox.Text) && peers != null && peers.Count > 0)
             {
@@ -1856,7 +1856,7 @@ namespace QuickShareUI
             var peersTitleTb = new TextBlock { Text = "Nearby Quick Share Devices", FontSize = 16, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
             Bind(peersTitleTb, TextBlock.ForegroundProperty, "TextPrimary");
             pHdr.Children.Add(peersTitleTb);
-            _scanBtn = new Button { Content = "Scan (4s)", HorizontalAlignment = HorizontalAlignment.Right };
+            _scanBtn = new Button { Content = "Scan", HorizontalAlignment = HorizontalAlignment.Right };
             _scanBtn.Click += async (s, e) => await ApiPostAsync("/api/scan", "");
             pHdr.Children.Add(_scanBtn);
             pTop.Children.Add(pHdr);
@@ -2213,7 +2213,7 @@ namespace QuickShareUI
             if (peers == null || peers.Count == 0)
             {
                 _peersListPanel.Children.Add(new TextBlock { Text = "No peers discovered yet", FontWeight = FontWeights.SemiBold, Foreground = _textPrimary, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 70, 0, 4) });
-                _peersListPanel.Children.Add(new TextBlock { Text = "Set phone Quick Share to Everyone and click Scan (4s).", FontSize = 12, Foreground = _textMuted, HorizontalAlignment = HorizontalAlignment.Center });
+                _peersListPanel.Children.Add(new TextBlock { Text = "Set phone Quick Share to Everyone and click Scan.", FontSize = 12, Foreground = _textMuted, HorizontalAlignment = HorizontalAlignment.Center });
                 return;
             }
             foreach (Dictionary<string, object> p in peers)

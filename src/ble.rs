@@ -110,6 +110,31 @@ mod imp {
         pub fn is_watching(&self) -> bool {
             self.watcher.is_some()
         }
+
+        /// Broadcast a legacy BLE `0xFE2C` Fast Initiation beacon to wake nearby Android/Samsung Quick Share receivers.
+        pub fn start_sender_fast_init() -> Result<Self> {
+            let publisher = BluetoothLEAdvertisementPublisher::new()
+                .context("BluetoothLEAdvertisementPublisher::new")?;
+            let raw: [u8; 14] = [
+                0x2C, 0xFE, 0xFC, 0x12, 0x8E, 0x01, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            let writer = DataWriter::new().context("DataWriter::new")?;
+            writer.WriteBytes(&raw).context("WriteBytes")?;
+            let buf = writer.DetachBuffer().context("DetachBuffer")?;
+            let section = BluetoothLEAdvertisementDataSection::Create(0x16, &buf)
+                .context("BluetoothLEAdvertisementDataSection::Create")?;
+            let adv = publisher.Advertisement().context("Advertisement")?;
+            adv.DataSections()
+                .context("DataSections")?
+                .Append(&section)
+                .context("Append section")?;
+            publisher.Start().context("publisher.Start")?;
+            info!("BLE 0xFE2C Fast Initiation sender beacon started");
+            Ok(Self {
+                publisher: Some(publisher),
+                watcher: None,
+            })
+        }
     }
 
     impl Drop for BleFastInit {
@@ -236,6 +261,10 @@ mod imp {
 
         pub fn is_watching(&self) -> bool {
             false
+        }
+
+        pub fn start_sender_fast_init() -> Result<Self> {
+            Ok(Self)
         }
     }
 }

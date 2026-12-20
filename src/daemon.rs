@@ -11,7 +11,9 @@ use tokio::sync::{oneshot, watch};
 
 use crate::ble::BleFastInit;
 use crate::config::{is_windows_startup_enabled, set_windows_startup, AppConfig};
-use crate::mdns::{discover_peers, gen_endpoint_id, DeviceType, MdnsAdvertiser, DiscoveredPeer};
+use crate::mdns::{
+    discover_peers_streaming, gen_endpoint_id, DeviceType, DiscoveredPeer, MdnsAdvertiser,
+};
 use crate::p2p::{classify_ip, list_local_interfaces, LocalInterface, TransportTier};
 use crate::qr_drop::QrDropServer;
 use crate::session::{
@@ -677,15 +679,24 @@ async fn handle_http_conn(mut stream: TcpStream, ctx: DaemonCtx, expected_token:
                     true
                 } else {
                     st.scanning = true;
-                    st.push_log("Scanning _FC9F5ED42C8A._tcp.local. for 4s...");
+                    st.push_log("Scanning nearby (BLE 0xFE2C wake + mDNS _FC9F5ED42C8A._tcp.local., 6s)...");
                     false
                 }
             };
             if !already {
                 ctx.bump();
                 let c = ctx.clone();
+                let c_part = ctx.clone();
                 tokio::spawn(async move {
-                    match discover_peers(Duration::from_secs(4)).await {
+                    match discover_peers_streaming(Duration::from_secs(6), move |partial| {
+                        {
+                            let mut st = c_part.state.lock().unwrap();
+                            st.peers = partial;
+                        }
+                        c_part.bump();
+                    })
+                    .await
+                    {
                         Ok(list) => {
                             let mut st = c.state.lock().unwrap();
                             st.push_log(format!("Discovery found {} peer(s).", list.len()));

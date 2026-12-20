@@ -97,15 +97,23 @@ pub fn parse_mdns_endpoint_info(encoded: &str) -> Result<(DeviceType, String)> {
 
 /// Parse raw `endpoint_info` bytes into `(DeviceType, device_name)`.
 pub fn parse_endpoint_info_bytes(bytes: &[u8]) -> Result<(DeviceType, String)> {
-    if bytes.len() < 19 {
+    if bytes.len() < 18 {
         return Err(anyhow!("endpoint_info too short: {} bytes", bytes.len()));
     }
     let device_type = DeviceType::from_u8((bytes[0] >> 1) & 0x07);
     let name_len = bytes[17] as usize;
+    if name_len == 0 {
+        return Ok((device_type, "Quick Share Device".to_string()));
+    }
     if 18 + name_len > bytes.len() {
         return Err(anyhow!("endpoint_info name length out of bounds"));
     }
     let name = String::from_utf8(bytes[18..18 + name_len].to_vec())?;
+    let name = if name.trim().is_empty() {
+        "Quick Share Device".to_string()
+    } else {
+        name
+    };
     Ok((device_type, name))
 }
 
@@ -160,6 +168,18 @@ impl MdnsAdvertiser {
 
 /// Discover nearby Quick Share peers via mDNS, ranking Direct P2P addresses ahead of LAN addresses.
 pub async fn discover_peers(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
+    discover_peers_streaming(timeout, |_| {}).await
+}
+
+/// Discover nearby Quick Share peers with BLE `0xFE2C` Fast Initiation wake and live streaming updates.
+pub async fn discover_peers_streaming<F>(
+    timeout: Duration,
+    mut on_update: F,
+) -> Result<Vec<DiscoveredPeer>>
+where
+    F: FnMut(Vec<DiscoveredPeer>),
+{
+    let _fast_init = crate::ble::BleFastInit::start_sender_fast_init().ok();
     let daemon = ServiceDaemon::new()?;
     let receiver = daemon.browse(SERVICE_TYPE)?;
     let local_ips = local_non_loopback_ips();
@@ -185,8 +205,22 @@ pub async fn discover_peers(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
                 match ev {
                     ServiceEvent::ServiceResolved(info) => {
                         let port = info.get_port();
-                        let Some(n_prop) = info.get_property("n") else { continue };
-                        let Ok((dt, name)) = parse_mdns_endpoint_info(n_prop.val_str()) else { continue };
+                        let fallback_host = info
+                            .get_hostname()
+                            .trim_end_matches('.')
+                            .trim_end_matches(".local")
+                            .to_string();
+                        let (dt, name) = info
+                            .get_property("n")
+                            .and_then(|n_prop| parse_mdns_endpoint_info(n_prop.val_str()).ok())
+                            .unwrap_or_else(|| {
+                                let label = if fallback_host.is_empty() {
+                                    "Quick Share Device".to_string()
+                                } else {
+                                    fallback_host
+                                };
+                                (DeviceType::Unknown, label)
+                            });
 
                         let mut addrs: Vec<SocketAddr> = info
                             .get_addresses_v4()
@@ -208,9 +242,16 @@ pub async fn discover_peers(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
                             addrs,
                             best_tier,
                         });
+                        let mut list: Vec<DiscoveredPeer> = peers.values().cloned().collect();
+                        list.sort_by_key(|p| p.best_tier);
+                        on_update(list);
                     }
                     ServiceEvent::ServiceRemoved(_, fullname) => {
-                        peers.remove(&fullname);
+                        if peers.remove(&fullname).is_some() {
+                            let mut list: Vec<DiscoveredPeer> = peers.values().cloned().collect();
+                            list.sort_by_key(|p| p.best_tier);
+                            on_update(list);
+                        }
                     }
                     _ => {}
                 }
