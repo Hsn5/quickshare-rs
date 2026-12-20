@@ -15,7 +15,8 @@ use crate::mdns::{discover_peers, gen_endpoint_id, DeviceType, MdnsAdvertiser, D
 use crate::p2p::{classify_ip, list_local_interfaces, LocalInterface, TransportTier};
 use crate::qr_drop::QrDropServer;
 use crate::session::{
-    run_inbound_session_async, run_outbound_session_with_log, OutboundPayload, SessionConfig,
+    run_inbound_session_with_progress, run_outbound_session_with_progress, OutboundPayload,
+    SessionConfig, TransferProgress,
 };
 use crate::wifi_direct::WiFiDirectAp;
 
@@ -48,6 +49,7 @@ struct DaemonState {
     scanning: bool,
     sending: bool,
     send_stage: Option<String>,
+    active_transfer: Option<TransferProgress>,
     peers: Vec<DiscoveredPeer>,
     queued_files: Vec<PathBuf>,
     recent: Vec<RecentEntry>,
@@ -125,6 +127,7 @@ pub async fn run_daemon(port: Option<u16>) -> Result<()> {
         scanning: false,
         sending: false,
         send_stage: None,
+        active_transfer: None,
         peers: Vec::new(),
         queued_files: Vec::new(),
         recent: Vec::new(),
@@ -325,7 +328,7 @@ fn start_receiver_task(ctx: &DaemonCtx) {
         )
         .ok();
 
-        let _qr = match QrDropServer::start(
+        let _qr = match QrDropServer::start_with_progress(
             cfg.out_dir.clone(),
             display_addr.ip(),
             c.shared_qr_files.clone(),
@@ -368,6 +371,16 @@ fn start_receiver_task(ctx: &DaemonCtx) {
                     st.push_log(msg);
                     drop(st);
                     c_qr.bump();
+                }
+            },
+            {
+                let c_prog = c.clone();
+                move |prog| {
+                    {
+                        let mut st = c_prog.state.lock().unwrap();
+                        st.active_transfer = prog;
+                    }
+                    c_prog.bump();
                 }
             },
         )
@@ -424,11 +437,12 @@ fn start_receiver_task(ctx: &DaemonCtx) {
                         Ok((stream, peer)) => {
                             c.log(format!("Incoming TCP from {peer}"));
                             let c_in = c.clone();
+                            let c_in_prog = c.clone();
                             let c_done = c.clone();
                             let out_dir = cfg.out_dir.clone();
                             let sess_clone = sess_cfg.clone();
                             tokio::spawn(async move {
-                                let res = run_inbound_session_async(
+                                let res = run_inbound_session_with_progress(
                                     stream,
                                     &out_dir,
                                     &sess_clone,
@@ -463,10 +477,18 @@ fn start_receiver_task(ctx: &DaemonCtx) {
                                             rx.await.unwrap_or(false)
                                         }
                                     },
+                                    move |prog| {
+                                        {
+                                            let mut st = c_in_prog.state.lock().unwrap();
+                                            st.active_transfer = Some(prog);
+                                        }
+                                        c_in_prog.bump();
+                                    },
                                 ).await;
                                 match res {
                                     Ok(done) => {
                                         let mut st = c_done.state.lock().unwrap();
+                                        st.active_transfer = None;
                                         for path in &done.files {
                                             let fname = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                                             let size = std::fs::metadata(path).map(|m| human_bytes(m.len())).unwrap_or_default();
@@ -497,6 +519,10 @@ fn start_receiver_task(ctx: &DaemonCtx) {
                                         c_done.bump();
                                     }
                                     Err(e) => {
+                                        {
+                                            let mut st = c_done.state.lock().unwrap();
+                                            st.active_transfer = None;
+                                        }
                                         c_done.log(format!("Inbound error: {e:#}"));
                                     }
                                 }
@@ -828,19 +854,33 @@ fn start_outbound(ctx: &DaemonCtx, target: &str, text_payload: Option<String>) {
     let c = ctx.clone();
     tokio::spawn(async move {
         let c_log = c.clone();
-        let res = run_outbound_session_with_log(addr, payload, &sess_cfg, move |stage| {
-            {
-                let mut st = c_log.state.lock().unwrap();
-                st.send_stage = Some(stage.clone());
-                st.push_log(stage);
-            }
-            c_log.bump();
-        })
+        let c_prog = c.clone();
+        let res = run_outbound_session_with_progress(
+            addr,
+            payload,
+            &sess_cfg,
+            move |stage| {
+                {
+                    let mut st = c_log.state.lock().unwrap();
+                    st.send_stage = Some(stage.clone());
+                    st.push_log(stage);
+                }
+                c_log.bump();
+            },
+            move |prog| {
+                {
+                    let mut st = c_prog.state.lock().unwrap();
+                    st.active_transfer = Some(prog);
+                }
+                c_prog.bump();
+            },
+        )
         .await;
         {
             let mut st = c.state.lock().unwrap();
             st.sending = false;
             st.send_stage = None;
+            st.active_transfer = None;
             match res {
                 Ok(sent) => st.push_log(format!(
                     "Sent {} to {} [PIN {}] (p2p={})",
@@ -938,6 +978,30 @@ fn serialize_state_json(st: &DaemonState) -> String {
         ));
     } else {
         out.push_str("\"pending_consent\":null,");
+    }
+
+    if let Some(t) = &st.active_transfer {
+        let pct = if t.total_bytes > 0 {
+            ((t.bytes_done as f64 / t.total_bytes as f64) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+        out.push_str(&format!(
+            "\"active_transfer\":{{\"direction\":{},\"file_name\":{},\"peer_name\":{},\"bytes_done\":{},\"total_bytes\":{},\"bytes_done_human\":{},\"total_bytes_human\":{},\"percent\":{:.1},\"speed_bps\":{:.1},\"speed_human\":{},\"eta_secs\":{:.1}}},",
+            json_str(&t.direction),
+            json_str(&t.file_name),
+            json_str(&t.peer_name),
+            t.bytes_done,
+            t.total_bytes,
+            json_str(&human_bytes(t.bytes_done)),
+            json_str(&human_bytes(t.total_bytes)),
+            pct,
+            t.speed_bps,
+            json_str(&format_speed(t.speed_bps)),
+            t.eta_secs,
+        ));
+    } else {
+        out.push_str("\"active_transfer\":null,");
     }
 
     out.push_str("\"peers\":[");
@@ -1073,6 +1137,18 @@ fn render_qr_bmp(data: &str) -> Option<Vec<u8>> {
         }
     }
     Some(bmp)
+}
+
+fn format_speed(bps: f64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    if bps >= MB {
+        format!("{:.1} MB/s", bps / MB)
+    } else if bps >= KB {
+        format!("{:.0} KB/s", bps / KB)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
 }
 
 fn human_bytes(bytes: u64) -> String {

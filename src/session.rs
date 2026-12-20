@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use prost::Message;
@@ -75,6 +75,43 @@ pub struct SentTransfer {
     pub pin_code: String,
     pub bytes_sent: u64,
     pub upgraded_to_p2p: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferProgress {
+    pub direction: String, // "send" | "receive"
+    pub file_name: String,
+    pub peer_name: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub speed_bps: f64,
+    pub eta_secs: f64,
+}
+
+pub fn make_progress(
+    direction: &str,
+    file_name: &str,
+    peer_name: &str,
+    bytes_done: u64,
+    total_bytes: u64,
+    started: Instant,
+) -> TransferProgress {
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    let speed_bps = bytes_done as f64 / elapsed;
+    let eta_secs = if speed_bps > 1.0 && total_bytes > bytes_done {
+        (total_bytes - bytes_done) as f64 / speed_bps
+    } else {
+        0.0
+    };
+    TransferProgress {
+        direction: direction.to_string(),
+        file_name: file_name.to_string(),
+        peer_name: peer_name.to_string(),
+        bytes_done,
+        total_bytes,
+        speed_bps,
+        eta_secs,
+    }
 }
 
 #[derive(Debug)]
@@ -289,15 +326,33 @@ where
 
 /// Async-consent variant of `run_inbound_session` for GUI / channel-driven approval.
 pub async fn run_inbound_session_async<F, Fut>(
+    stream: TcpStream,
+    out_dir: &Path,
+    cfg: &SessionConfig,
+    p2p_upgrade_bind: Option<SocketAddr>,
+    consent_fn: F,
+) -> Result<ReceivedTransfer>
+where
+    F: FnMut(String, String, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    run_inbound_session_with_progress(stream, out_dir, cfg, p2p_upgrade_bind, consent_fn, |_| {})
+        .await
+}
+
+/// Async-consent inbound session with throttled live `TransferProgress` callbacks.
+pub async fn run_inbound_session_with_progress<F, Fut, P>(
     mut stream: TcpStream,
     out_dir: &Path,
     cfg: &SessionConfig,
     p2p_upgrade_bind: Option<SocketAddr>,
     mut consent_fn: F,
+    mut progress_fn: P,
 ) -> Result<ReceivedTransfer>
 where
     F: FnMut(String, String, String) -> Fut,
     Fut: std::future::Future<Output = bool>,
+    P: FnMut(TransferProgress),
 {
     fs::create_dir_all(out_dir).await?;
     let local_endpoint_id: String = rand::thread_rng()
@@ -468,6 +523,10 @@ where
     let mut completed_files: Vec<PathBuf> = Vec::new();
     let mut completed_texts: Vec<String> = Vec::new();
     let mut accepted_transfer = false;
+    let mut total_inbound_bytes: u64 = 0;
+    let mut bytes_received: u64 = 0;
+    let mut recv_started: Option<Instant> = None;
+    let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
 
     loop {
         // If a P2P upgrade listener is active, race incoming upgrade connection against old stream
@@ -718,6 +777,11 @@ where
                                                 };
                                                 let status = if accept {
                                                     accepted_transfer = true;
+                                                    total_inbound_bytes = files_map
+                                                        .values()
+                                                        .map(|i| i.total_size)
+                                                        .sum();
+                                                    recv_started = Some(Instant::now());
                                                     for inc in files_map.values_mut() {
                                                         inc.file = Some(
                                                             File::create(&inc.path).await?,
@@ -759,12 +823,33 @@ where
                     }
                     Ok(PayloadType::File) => {
                         if let Some(inc) = files_map.get_mut(&pid) {
+                            let fname = inc
+                                .path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "file".to_string());
                             if let (Some(f), Some(body)) = (inc.file.as_mut(), chunk.body.as_ref())
                             {
                                 let offset = chunk.offset.unwrap_or(0).max(0) as u64;
                                 f.seek(SeekFrom::Start(offset)).await?;
                                 f.write_all(body).await?;
                                 inc.received = inc.received.saturating_add(body.len() as u64);
+                                bytes_received = bytes_received.saturating_add(body.len() as u64);
+                                if total_inbound_bytes > 0
+                                    && (last_progress_emit.elapsed() >= Duration::from_millis(100)
+                                        || bytes_received >= total_inbound_bytes)
+                                {
+                                    let st = recv_started.get_or_insert_with(Instant::now);
+                                    progress_fn(make_progress(
+                                        "receive",
+                                        &fname,
+                                        &remote_name,
+                                        bytes_received,
+                                        total_inbound_bytes,
+                                        *st,
+                                    ));
+                                    last_progress_emit = Instant::now();
+                                }
                             }
                             if is_last {
                                 if let Some(mut finished) = files_map.remove(&pid) {
@@ -822,10 +907,25 @@ pub async fn run_outbound_session_with_log<F>(
     addr: SocketAddr,
     payload: OutboundPayload,
     cfg: &SessionConfig,
-    mut log_fn: F,
+    log_fn: F,
 ) -> Result<SentTransfer>
 where
     F: FnMut(String),
+{
+    run_outbound_session_with_progress(addr, payload, cfg, log_fn, |_| {}).await
+}
+
+/// Connect to a Quick Share receiver at `addr` with milestone logging and throttled `TransferProgress` callbacks.
+pub async fn run_outbound_session_with_progress<F, P>(
+    addr: SocketAddr,
+    payload: OutboundPayload,
+    cfg: &SessionConfig,
+    mut log_fn: F,
+    mut progress_fn: P,
+) -> Result<SentTransfer>
+where
+    F: FnMut(String),
+    P: FnMut(TransferProgress),
 {
     let mut stream = TcpStream::connect(addr)
         .await
@@ -1216,6 +1316,10 @@ where
     log_fn("Receiver accepted — streaming payload...".to_string());
 
     // 8. Stream file or text payloads
+    let total_bytes: u64 = file_entries.iter().map(|(_, _, sz)| *sz).sum();
+    let send_started = Instant::now();
+    let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
+    let peer_label = addr.to_string();
     let mut bytes_sent: u64 = 0;
     for (pid, path, size) in file_entries {
         let mut f = File::open(&path).await?;
@@ -1228,7 +1332,7 @@ where
             r#type: Some(PayloadType::File as i32),
             total_size: Some(size as i64),
             is_sensitive: Some(false),
-            file_name: Some(fname),
+            file_name: Some(fname.clone()),
             ..Default::default()
         };
 
@@ -1283,6 +1387,20 @@ where
                 .context("[stage: send file chunk]")?;
             offset += n as u64;
             bytes_sent += n as u64;
+            if total_bytes > 0
+                && (last_progress_emit.elapsed() >= Duration::from_millis(100)
+                    || bytes_sent >= total_bytes)
+            {
+                progress_fn(make_progress(
+                    "send",
+                    &fname,
+                    &peer_label,
+                    bytes_sent,
+                    total_bytes,
+                    send_started,
+                ));
+                last_progress_emit = Instant::now();
+            }
         }
     }
 

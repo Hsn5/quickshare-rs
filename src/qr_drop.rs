@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use rand::Rng;
@@ -9,6 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{info, warn};
+
+use crate::session::{make_progress, TransferProgress};
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
@@ -28,6 +31,20 @@ impl QrDropServer {
     where
         F: Fn(String) + Send + Sync + 'static,
     {
+        Self::start_with_progress(out_dir, display_ip, shared_files, on_event, |_| {}).await
+    }
+
+    pub async fn start_with_progress<F, P>(
+        out_dir: PathBuf,
+        display_ip: IpAddr,
+        shared_files: Arc<Mutex<Vec<PathBuf>>>,
+        on_event: F,
+        on_progress: P,
+    ) -> Result<(Self, String)>
+    where
+        F: Fn(String) + Send + Sync + 'static,
+        P: Fn(Option<TransferProgress>) + Send + Sync + 'static,
+    {
         fs::create_dir_all(&out_dir).await?;
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
             .await
@@ -42,6 +59,7 @@ impl QrDropServer {
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let cb = Arc::new(on_event);
+        let prog_cb = Arc::new(on_progress);
         let token_arc = Arc::new(token);
 
         tokio::spawn(async move {
@@ -58,9 +76,20 @@ impl QrDropServer {
                         let tok = token_arc.clone();
                         let shared = shared_files.clone();
                         let cb_c = cb.clone();
+                        let prog_c = prog_cb.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_http(stream, &out, &tok, &shared, cb_c.as_ref()).await {
+                            if let Err(e) = handle_http(
+                                stream,
+                                &out,
+                                &tok,
+                                &shared,
+                                cb_c.as_ref(),
+                                prog_c.as_ref(),
+                            )
+                            .await
+                            {
                                 warn!("QR Drop request error: {e:#}");
+                                prog_c(None);
                             }
                         });
                     }
@@ -88,6 +117,7 @@ async fn handle_http(
     expected_token: &str,
     shared_files: &Arc<Mutex<Vec<PathBuf>>>,
     on_event: &(dyn Fn(String) + Send + Sync),
+    on_progress: &(dyn Fn(Option<TransferProgress>) + Send + Sync),
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let header_end = loop {
@@ -160,22 +190,39 @@ async fn handle_http(
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "download.bin".to_string())
                 .replace('"', "_");
+            let total = meta.len();
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                meta.len()
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(head.as_bytes()).await?;
             let mut f = File::open(&path).await?;
             let mut chunk = vec![0u8; 64 * 1024];
+            let started = Instant::now();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut sent: u64 = 0;
             loop {
                 let n = f.read(&mut chunk).await?;
                 if n == 0 {
                     break;
                 }
                 stream.write_all(&chunk[..n]).await?;
+                sent += n as u64;
+                if total > 0 && (last_emit.elapsed() >= Duration::from_millis(100) || sent >= total)
+                {
+                    on_progress(Some(make_progress(
+                        "send",
+                        &fname,
+                        "QR Drop",
+                        sent,
+                        total,
+                        started,
+                    )));
+                    last_emit = Instant::now();
+                }
             }
             stream.flush().await?;
-            on_event(format!("QR Drop sent file to phone: {fname} ({} bytes)", meta.len()));
+            on_progress(None);
+            on_event(format!("QR Drop sent file to phone: {fname} ({total} bytes)"));
         }
         ("POST", "/upload") => {
             let raw_name = query_param(query, "name").unwrap_or_else(|| "upload.bin".to_string());
@@ -188,23 +235,45 @@ async fn handle_http(
             let dest = unique_path(out_dir.join(&safe_name));
             let mut file = File::create(&dest).await?;
 
+            let total = content_length as u64;
+            let started = Instant::now();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut received: u64 = 0;
+
             let mut remaining = content_length;
             let pre = leftover.len().min(remaining);
             if pre > 0 {
                 file.write_all(&leftover[..pre]).await?;
                 remaining -= pre;
+                received += pre as u64;
             }
             let mut chunk = vec![0u8; 64 * 1024];
             while remaining > 0 {
                 let to_read = remaining.min(chunk.len());
                 let n = stream.read(&mut chunk[..to_read]).await?;
                 if n == 0 {
+                    on_progress(None);
                     return Err(anyhow!("Unexpected EOF during QR upload"));
                 }
                 file.write_all(&chunk[..n]).await?;
                 remaining -= n;
+                received += n as u64;
+                if total > 0
+                    && (last_emit.elapsed() >= Duration::from_millis(100) || received >= total)
+                {
+                    on_progress(Some(make_progress(
+                        "receive",
+                        &safe_name,
+                        "QR Drop",
+                        received,
+                        total,
+                        started,
+                    )));
+                    last_emit = Instant::now();
+                }
             }
             file.flush().await?;
+            on_progress(None);
             info!("QR Drop saved {} ({content_length} bytes)", dest.display());
             on_event(format!("QR Drop received file: {} ({content_length} bytes)", dest.display()));
             write_response(&mut stream, "200 OK", "text/plain", b"OK").await?;

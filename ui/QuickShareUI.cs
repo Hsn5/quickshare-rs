@@ -16,6 +16,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -212,6 +213,31 @@ namespace QuickShareUI
         private TextBlock _consentPin;
         private TextBlock _consentSummary;
 
+        // Gemini AirDrop Animations & Live Transfer HUD
+        private Border _auroraBar;
+        private Border _transferHud;
+        private System.Windows.Shapes.Path _hudArcPath;
+        private System.Windows.Shapes.Ellipse _hudSpinRing;
+        private System.Windows.Shapes.Ellipse _hudBurstRing;
+        private TextBlock _hudPctText;
+        private TextBlock _hudTitleText;
+        private TextBlock _hudFileText;
+        private TextBlock _hudBytesText;
+        private TextBlock _hudSpeedText;
+        private TextBlock _hudEtaText;
+        private Border _hudBarTrack;
+        private Border _hudBarFill;
+        private Storyboard _hudSpinSb;
+        private DispatcherTimer _hudHoldTimer;
+        private bool _wasTransferActive = false;
+
+        // AirDrop Radar Hero (Send Tab)
+        private Border _radarCard;
+        private TextBlock _radarStatusText;
+        private Storyboard _radarSb;
+        private bool _radarRunning = false;
+        private bool _hudSpinRunning = false;
+
         // Theme Palette
         private SolidColorBrush _bgWindow, _bgSidebar, _bgCard, _bgElevated, _bgInput, _bgBtn, _bgBtnHover;
         private SolidColorBrush _borderCard, _borderSubtle, _textPrimary, _textMuted, _textFaint;
@@ -296,6 +322,16 @@ namespace QuickShareUI
                 _toastPill.Visibility = Visibility.Collapsed;
                 _headerActionBtn.Visibility = Visibility.Visible;
             };
+
+            _hudHoldTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
+            _hudHoldTimer.Tick += (s, e) =>
+            {
+                _hudHoldTimer.Stop();
+                if (!_wasTransferActive) _transferHud.Visibility = Visibility.Collapsed;
+            };
+
+            IsVisibleChanged += (s, e) => SyncAnimationVisibility();
+            StateChanged += (s, e) => SyncAnimationVisibility();
 
             BuildResources();
             BuildVisualTree();
@@ -822,13 +858,22 @@ namespace QuickShareUI
                 _consentFrom.Text = "From: " + (consent["remote_name"] as string ?? "");
                 _consentPin.Text = consent["pin"] as string ?? "";
                 _consentSummary.Text = consent["summary"] as string ?? "";
-                _consentOverlay.Visibility = Visibility.Visible;
+                if (_consentOverlay.Visibility != Visibility.Visible)
+                {
+                    _consentOverlay.Visibility = Visibility.Visible;
+                    AnimateConsentOpen();
+                }
                 BringToFront();
             }
             else
             {
                 _consentOverlay.Visibility = Visibility.Collapsed;
             }
+
+            // Live Transfer Progress & Speed HUD + AirDrop Radar
+            var xfer = st.ContainsKey("active_transfer") ? st["active_transfer"] as Dictionary<string, object> : null;
+            UpdateTransferHud(xfer);
+            UpdateRadarState(scanning);
         }
 
         private async void LoadQrBitmapAsync(string kind)
@@ -1140,12 +1185,28 @@ namespace QuickShareUI
             _rootGrid.Children.Add(_sidebarHairline);
 
             // Main Right Area
-            var mainDock = new DockPanel { Margin = new Thickness(22, 18, 22, 20) };
-            Grid.SetColumn(mainDock, 2);
+            var rightHost = new DockPanel();
+            Grid.SetColumn(rightHost, 2);
+
+            _auroraBar = new Border
+            {
+                Height = 3,
+                Background = MakeGeminiGradient(),
+                Opacity = 0.85
+            };
+            DockPanel.SetDock(_auroraBar, Dock.Top);
+            rightHost.Children.Add(_auroraBar);
+
+            var mainDock = new DockPanel { Margin = new Thickness(22, 16, 22, 20) };
 
             var header = BuildTopHeader();
             DockPanel.SetDock(header, Dock.Top);
             mainDock.Children.Add(header);
+
+            _transferHud = BuildTransferHud();
+            _transferHud.Visibility = Visibility.Collapsed;
+            DockPanel.SetDock(_transferHud, Dock.Top);
+            mainDock.Children.Add(_transferHud);
 
             _contentHost = new Grid { Margin = new Thickness(0, 14, 0, 0) };
             _tabViews[0] = BuildReceiveTab();
@@ -1154,10 +1215,12 @@ namespace QuickShareUI
             for (int i = 0; i < 3; i++)
             {
                 _tabViews[i].Visibility = i == 0 ? Visibility.Visible : Visibility.Collapsed;
+                _tabViews[i].RenderTransform = new TranslateTransform(0, 0);
                 _contentHost.Children.Add(_tabViews[i]);
             }
             mainDock.Children.Add(_contentHost);
-            _rootGrid.Children.Add(mainDock);
+            rightHost.Children.Add(mainDock);
+            _rootGrid.Children.Add(rightHost);
 
             // Consent Overlay
             _consentOverlay = BuildConsentOverlay();
@@ -1386,11 +1449,23 @@ namespace QuickShareUI
 
         private void SelectTab(int idx)
         {
+            if (_activeTab == idx && _tabViews[idx].Visibility == Visibility.Visible) return;
             _activeTab = idx;
             for (int i = 0; i < 3; i++)
             {
                 _tabViews[i].Visibility = i == idx ? Visibility.Visible : Visibility.Collapsed;
             }
+            try
+            {
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                _tabViews[idx].BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+                var tt = _tabViews[idx].RenderTransform as TranslateTransform;
+                if (tt != null)
+                {
+                    tt.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(10.0, 0.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+                }
+            }
+            catch { }
             string[] titles = { "Receive & QR Drop", "Send Files & Text", "Settings & Activity Log" };
             string[] subs = {
                 "Accept native Quick Share or scan QR from any phone",
@@ -1793,6 +1868,8 @@ namespace QuickShareUI
                 if (_lastState != null) ApplyStateToUi(_lastState);
             };
             pTop.Children.Add(_targetInputBox);
+            _radarCard = BuildRadarHero();
+            pTop.Children.Add(_radarCard);
             var pDiv = new Border { Height = 1, Margin = new Thickness(0, 0, 0, 10) };
             Bind(pDiv, Border.BackgroundProperty, "BorderSubtle");
             pTop.Children.Add(pDiv);
@@ -2240,6 +2317,384 @@ namespace QuickShareUI
             if (b >= 1024L * 1024L) return string.Format("{0:F1} MB", b / (1024.0 * 1024.0));
             if (b >= 1024L) return string.Format("{0:F1} KB", b / 1024.0);
             return b + " B";
+        }
+
+        // =================== GEMINI AIRDROP ANIMATIONS & HUD ===================
+
+        private static LinearGradientBrush MakeGeminiGradient()
+        {
+            var g = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+            g.GradientStops.Add(new GradientStop(Color.FromRgb(66, 133, 244), 0.0));   // Gemini Blue
+            g.GradientStops.Add(new GradientStop(Color.FromRgb(155, 114, 203), 0.36)); // Gemini Violet
+            g.GradientStops.Add(new GradientStop(Color.FromRgb(217, 101, 112), 0.68)); // Gemini Rose
+            g.GradientStops.Add(new GradientStop(Color.FromRgb(45, 212, 191), 1.0));   // QuickShare Teal
+            g.Freeze();
+            return g;
+        }
+
+        private Border BuildTransferHud()
+        {
+            var card = new Border
+            {
+                BorderBrush = MakeGeminiGradient(),
+                BorderThickness = new Thickness(1.5),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(16, 12, 16, 12),
+                Margin = new Thickness(0, 12, 0, 0)
+            };
+            Bind(card, Border.BackgroundProperty, "BgCard");
+            card.Effect = new DropShadowEffect { Color = Color.FromRgb(66, 133, 244), BlurRadius = 18, ShadowDepth = 0, Opacity = 0.22 };
+
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+            g.ColumnDefinitions.Add(new ColumnDefinition());
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            // Left: 64x64 AirDrop Ring
+            var ringHost = new Grid { Width = 60, Height = 60, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
+            var trackRing = new System.Windows.Shapes.Ellipse { Width = 56, Height = 56, StrokeThickness = 4.5 };
+            Bind(trackRing, System.Windows.Shapes.Shape.StrokeProperty, "BorderCard");
+
+            _hudSpinRing = new System.Windows.Shapes.Ellipse
+            {
+                Width = 60,
+                Height = 60,
+                Stroke = MakeGeminiGradient(),
+                StrokeThickness = 1.6,
+                StrokeDashArray = new DoubleCollection { 4, 4 },
+                Opacity = 0.75,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new RotateTransform(0)
+            };
+            _hudSpinSb = new Storyboard { RepeatBehavior = RepeatBehavior.Forever };
+            var spinAnim = new DoubleAnimation(0, 360, TimeSpan.FromSeconds(3.2));
+            Storyboard.SetTarget(spinAnim, _hudSpinRing);
+            Storyboard.SetTargetProperty(spinAnim, new PropertyPath("(UIElement.RenderTransform).(RotateTransform.Angle)"));
+            _hudSpinSb.Children.Add(spinAnim);
+
+            _hudBurstRing = new System.Windows.Shapes.Ellipse
+            {
+                Width = 56,
+                Height = 56,
+                Stroke = _accentEmerald,
+                StrokeThickness = 2.5,
+                Opacity = 0,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new ScaleTransform(1, 1)
+            };
+
+            _hudArcPath = new System.Windows.Shapes.Path
+            {
+                Stroke = MakeGeminiGradient(),
+                StrokeThickness = 4.5,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                Width = 60,
+                Height = 60
+            };
+
+            _hudPctText = new TextBlock
+            {
+                Text = "0%",
+                FontSize = 13,
+                FontWeight = FontWeights.Bold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new ScaleTransform(1, 1)
+            };
+            Bind(_hudPctText, TextBlock.ForegroundProperty, "TextPrimary");
+
+            ringHost.Children.Add(_hudSpinRing);
+            ringHost.Children.Add(trackRing);
+            ringHost.Children.Add(_hudBurstRing);
+            ringHost.Children.Add(_hudArcPath);
+            ringHost.Children.Add(_hudPctText);
+            Grid.SetColumn(ringHost, 0);
+
+            // Middle: Title + File + Gemini Progress Bar + Bytes
+            var mid = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 16, 0) };
+            _hudTitleText = new TextBlock { FontSize = 13.5, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
+            Bind(_hudTitleText, TextBlock.ForegroundProperty, "TextPrimary");
+            _hudFileText = new TextBlock { FontSize = 11.5, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 1, 0, 6) };
+            Bind(_hudFileText, TextBlock.ForegroundProperty, "TextMuted");
+
+            _hudBarTrack = new Border { Height = 7, CornerRadius = new CornerRadius(3.5), ClipToBounds = true };
+            Bind(_hudBarTrack, Border.BackgroundProperty, "BgInput");
+            _hudBarFill = new Border { Height = 7, CornerRadius = new CornerRadius(3.5), Background = MakeGeminiGradient(), HorizontalAlignment = HorizontalAlignment.Left, Width = 0 };
+            _hudBarTrack.Child = _hudBarFill;
+
+            _hudBytesText = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 11, Margin = new Thickness(0, 5, 0, 0) };
+            Bind(_hudBytesText, TextBlock.ForegroundProperty, "TextMuted");
+
+            mid.Children.Add(_hudTitleText);
+            mid.Children.Add(_hudFileText);
+            mid.Children.Add(_hudBarTrack);
+            mid.Children.Add(_hudBytesText);
+            Grid.SetColumn(mid, 1);
+
+            // Right: Live Speed Pill + ETA
+            var right = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+            var speedPill = new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(10, 4, 10, 4), HorizontalAlignment = HorizontalAlignment.Right };
+            speedPill.Background = new SolidColorBrush(Color.FromArgb(34, 66, 133, 244));
+            speedPill.BorderBrush = MakeGeminiGradient();
+            speedPill.BorderThickness = new Thickness(1);
+            _hudSpeedText = new TextBlock { Text = "0.0 MB/s", FontFamily = new FontFamily("Consolas"), FontSize = 13, FontWeight = FontWeights.Bold };
+            Bind(_hudSpeedText, TextBlock.ForegroundProperty, "AccentTeal");
+            speedPill.Child = _hudSpeedText;
+            _hudEtaText = new TextBlock { FontSize = 11, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 4, 2, 0) };
+            Bind(_hudEtaText, TextBlock.ForegroundProperty, "TextMuted");
+            right.Children.Add(speedPill);
+            right.Children.Add(_hudEtaText);
+            Grid.SetColumn(right, 2);
+
+            g.Children.Add(ringHost);
+            g.Children.Add(mid);
+            g.Children.Add(right);
+            card.Child = g;
+            return card;
+        }
+
+        private Border BuildRadarHero()
+        {
+            var card = new Border
+            {
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Height = 112,
+                Margin = new Thickness(0, 0, 0, 10),
+                ClipToBounds = true
+            };
+            Bind(card, Border.BackgroundProperty, "BgInput");
+            Bind(card, Border.BorderBrushProperty, "BorderSubtle");
+
+            var g = new Grid();
+            var ringsHost = new Grid { Width = 96, Height = 96, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            _radarSb = new Storyboard { RepeatBehavior = RepeatBehavior.Forever };
+
+            Brush[] ringBrushes = {
+                new SolidColorBrush(Color.FromRgb(66, 133, 244)),
+                new SolidColorBrush(Color.FromRgb(155, 114, 203)),
+                new SolidColorBrush(Color.FromRgb(45, 212, 191))
+            };
+            for (int i = 0; i < 3; i++)
+            {
+                var ring = new System.Windows.Shapes.Ellipse
+                {
+                    Width = 84,
+                    Height = 84,
+                    Stroke = ringBrushes[i],
+                    StrokeThickness = 1.6,
+                    Opacity = 0.0,
+                    RenderTransformOrigin = new Point(0.5, 0.5),
+                    RenderTransform = new ScaleTransform(0.3, 0.3)
+                };
+                TimeSpan begin = TimeSpan.FromMilliseconds(i * 650);
+                TimeSpan dur = TimeSpan.FromMilliseconds(1950);
+                var ease = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+
+                var sx = new DoubleAnimation(0.28, 1.45, dur) { BeginTime = begin, EasingFunction = ease };
+                var sy = new DoubleAnimation(0.28, 1.45, dur) { BeginTime = begin, EasingFunction = ease };
+                var op = new DoubleAnimation(0.8, 0.0, dur) { BeginTime = begin, EasingFunction = ease };
+                Storyboard.SetTarget(sx, ring);
+                Storyboard.SetTargetProperty(sx, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleX)"));
+                Storyboard.SetTarget(sy, ring);
+                Storyboard.SetTargetProperty(sy, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleY)"));
+                Storyboard.SetTarget(op, ring);
+                Storyboard.SetTargetProperty(op, new PropertyPath("Opacity"));
+                _radarSb.Children.Add(sx);
+                _radarSb.Children.Add(sy);
+                _radarSb.Children.Add(op);
+                ringsHost.Children.Add(ring);
+            }
+
+            // Center Gemini Sparkle
+            var sparkle = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 13,0 Q 13,13 26,13 Q 13,13 13,26 Q 13,13 0,13 Q 13,13 13,0 Z"),
+                Fill = MakeGeminiGradient(),
+                Width = 26,
+                Height = 26,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new ScaleTransform(1, 1)
+            };
+            var pulseX = new DoubleAnimation(0.9, 1.12, TimeSpan.FromMilliseconds(950)) { AutoReverse = true };
+            var pulseY = new DoubleAnimation(0.9, 1.12, TimeSpan.FromMilliseconds(950)) { AutoReverse = true };
+            Storyboard.SetTarget(pulseX, sparkle);
+            Storyboard.SetTargetProperty(pulseX, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleX)"));
+            Storyboard.SetTarget(pulseY, sparkle);
+            Storyboard.SetTargetProperty(pulseY, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleY)"));
+            _radarSb.Children.Add(pulseX);
+            _radarSb.Children.Add(pulseY);
+            ringsHost.Children.Add(sparkle);
+
+            _radarStatusText = new TextBlock
+            {
+                Text = "Ready to scan nearby",
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            Bind(_radarStatusText, TextBlock.ForegroundProperty, "TextMuted");
+
+            g.Children.Add(ringsHost);
+            g.Children.Add(_radarStatusText);
+            card.Child = g;
+            return card;
+        }
+
+        private void UpdateTransferHud(Dictionary<string, object> xfer)
+        {
+            if (xfer != null)
+            {
+                _hudHoldTimer.Stop();
+                _wasTransferActive = true;
+                _transferHud.Visibility = Visibility.Visible;
+
+                string dir = xfer["direction"] as string ?? "send";
+                string fname = xfer["file_name"] as string ?? "file";
+                string peer = xfer["peer_name"] as string ?? "";
+                string doneH = xfer["bytes_done_human"] as string ?? "0 B";
+                string totH = xfer["total_bytes_human"] as string ?? "0 B";
+                double pct = Convert.ToDouble(xfer["percent"]);
+                string spd = xfer["speed_human"] as string ?? "0 B/s";
+                double eta = Convert.ToDouble(xfer["eta_secs"]);
+
+                _hudTitleText.Text = dir == "receive"
+                    ? ("Receiving from " + peer)
+                    : ("Sending to " + peer);
+                _hudFileText.Text = fname;
+                _hudBytesText.Text = string.Format("{0} / {1}", doneH, totH);
+                _hudSpeedText.Text = spd;
+                _hudEtaText.Text = eta >= 1.0 ? string.Format("{0:F0}s left", eta) : "Almost done";
+                _hudPctText.Text = string.Format("{0:F0}%", pct);
+
+                UpdateTransferRing(pct, false);
+                double trackW = _hudBarTrack.ActualWidth > 20 ? _hudBarTrack.ActualWidth : 340;
+                double targetW = Math.Max(6, trackW * Math.Min(1.0, pct / 100.0));
+                _hudBarFill.BeginAnimation(WidthProperty, new DoubleAnimation(targetW, TimeSpan.FromMilliseconds(95)));
+
+                if (!_hudSpinRunning && IsVisible && WindowState != WindowState.Minimized)
+                {
+                    _hudSpinSb.Begin();
+                    _hudSpinRunning = true;
+                }
+            }
+            else if (_wasTransferActive)
+            {
+                _wasTransferActive = false;
+                if (_hudSpinRunning)
+                {
+                    _hudSpinSb.Stop();
+                    _hudSpinRunning = false;
+                }
+                UpdateTransferRing(100.0, true);
+                _hudPctText.Text = "✓";
+                _hudSpeedText.Text = "Done";
+                _hudEtaText.Text = "Complete";
+                double trackW = _hudBarTrack.ActualWidth > 20 ? _hudBarTrack.ActualWidth : 340;
+                _hudBarFill.BeginAnimation(WidthProperty, new DoubleAnimation(trackW, TimeSpan.FromMilliseconds(160)));
+                PlayCompletionBurst();
+                _hudHoldTimer.Stop();
+                _hudHoldTimer.Start();
+            }
+        }
+
+        private void UpdateTransferRing(double pct, bool completed)
+        {
+            _hudArcPath.Stroke = completed ? (Brush)_accentEmerald : MakeGeminiGradient();
+            double p = Math.Max(0.0, Math.Min(99.9, pct));
+            if (completed) p = 99.99;
+            if (p < 0.5)
+            {
+                _hudArcPath.Data = Geometry.Empty;
+                return;
+            }
+            double r = 27.75;
+            double cx = 30.0, cy = 30.0;
+            double angle = (p / 100.0) * 2.0 * Math.PI - Math.PI / 2.0;
+            double x0 = cx, y0 = cy - r;
+            double x1 = cx + r * Math.Cos(angle);
+            double y1 = cy + r * Math.Sin(angle);
+            bool largeArc = p > 50.0;
+            string geom = string.Format(
+                System.Globalization.CultureInfo.InvariantCulture,
+                "M {0:F2},{1:F2} A {2:F2},{2:F2} 0 {3} 1 {4:F2},{5:F2}",
+                x0, y0, r, largeArc ? 1 : 0, x1, y1);
+            _hudArcPath.Data = Geometry.Parse(geom);
+        }
+
+        private void PlayCompletionBurst()
+        {
+            try
+            {
+                var ease = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.6 };
+                var st = _hudPctText.RenderTransform as ScaleTransform;
+                if (st != null)
+                {
+                    st.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.5, 1.15, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease });
+                    st.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.5, 1.15, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease });
+                }
+                var bt = _hudBurstRing.RenderTransform as ScaleTransform;
+                if (bt != null)
+                {
+                    bt.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 1.55, TimeSpan.FromMilliseconds(550)));
+                    bt.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 1.55, TimeSpan.FromMilliseconds(550)));
+                }
+                _hudBurstRing.BeginAnimation(OpacityProperty, new DoubleAnimation(0.85, 0.0, TimeSpan.FromMilliseconds(550)));
+            }
+            catch { }
+        }
+
+        private void UpdateRadarState(bool scanning)
+        {
+            bool active = scanning && IsVisible && WindowState != WindowState.Minimized;
+            _radarStatusText.Text = scanning ? "Scanning AirDrop / Quick Share nearby…" : "Ready to scan nearby";
+            _radarStatusText.Foreground = scanning ? _accentTeal : _textMuted;
+            if (active && !_radarRunning)
+            {
+                _radarSb.Begin();
+                _radarRunning = true;
+            }
+            else if (!active && _radarRunning)
+            {
+                _radarSb.Stop();
+                _radarRunning = false;
+            }
+        }
+
+        private void SyncAnimationVisibility()
+        {
+            bool vis = IsVisible && WindowState != WindowState.Minimized;
+            if (!vis)
+            {
+                if (_radarRunning) { _radarSb.Stop(); _radarRunning = false; }
+                if (_hudSpinRunning) { _hudSpinSb.Stop(); _hudSpinRunning = false; }
+            }
+            else if (_lastState != null)
+            {
+                bool scanning = Convert.ToBoolean(_lastState["scanning"]);
+                UpdateRadarState(scanning);
+            }
+        }
+
+        private void AnimateConsentOpen()
+        {
+            try
+            {
+                _consentCard.RenderTransformOrigin = new Point(0.5, 0.5);
+                var st = new ScaleTransform(0.92, 0.92);
+                _consentCard.RenderTransform = st;
+                var ease = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.35 };
+                st.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.92, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+                st.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.92, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+                _consentOverlay.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(180)));
+            }
+            catch { }
         }
     }
 }
