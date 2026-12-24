@@ -20,10 +20,10 @@ use crate::p2p::{
 };
 use crate::proto::offline::{
     BandwidthUpgradeNegotiationFrame, BwuEventType, ClientIntroduction, ClientIntroductionAck,
-    ConnectionRequestFrame, ConnectionResponseFrame, DisconnectionFrame, KeepAliveFrame,
-    OfflineFrame, OfflineFrameType, OfflineV1Frame, OfflineVersion, OsInfo, OsType, PacketType,
-    PayloadChunk, PayloadHeader, PayloadTransferFrame, PayloadType, ResponseStatus,
-    SafeToClosePriorChannel, UpgradePathInfo, CHUNK_FLAG_LAST,
+    ConnectionRequestFrame, ConnectionResponseFrame, ControlEventType, ControlMessage,
+    DisconnectionFrame, KeepAliveFrame, OfflineFrame, OfflineFrameType, OfflineV1Frame,
+    OfflineVersion, OsInfo, OsType, PacketType, PayloadChunk, PayloadHeader, PayloadTransferFrame,
+    PayloadType, ResponseStatus, SafeToClosePriorChannel, UpgradePathInfo, CHUNK_FLAG_LAST,
 };
 use crate::proto::sharing::{
     FileMetadata, FileType, IntroductionFrame, PairedKeyEncryptionFrame, PairedKeyResultFrame,
@@ -33,6 +33,7 @@ use crate::proto::sharing::{
 
 const MAX_FRAME_LEN: usize = 5 * 1024 * 1024;
 const FILE_CHUNK_SIZE: usize = 512 * 1024;
+const PAYLOAD_ACK_INTERVAL: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -120,6 +121,7 @@ struct IncomingFile {
     file: Option<File>,
     total_size: u64,
     received: u64,
+    last_acked: u64,
 }
 
 /// Read a 4-byte big-endian length-prefixed frame.
@@ -245,17 +247,93 @@ fn make_keepalive_ack() -> OfflineFrame {
     }
 }
 
-fn make_disconnection() -> OfflineFrame {
+fn make_disconnection_request() -> OfflineFrame {
     OfflineFrame {
         version: Some(OfflineVersion::V1 as i32),
         v1: Some(OfflineV1Frame {
             r#type: Some(OfflineFrameType::Disconnection as i32),
             disconnection: Some(DisconnectionFrame {
                 request_safe_to_disconnect: Some(true),
+                ack_safe_to_disconnect: Some(false),
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+fn make_disconnection_ack() -> OfflineFrame {
+    OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::Disconnection as i32),
+            disconnection: Some(DisconnectionFrame {
+                request_safe_to_disconnect: Some(false),
                 ack_safe_to_disconnect: Some(true),
             }),
             ..Default::default()
         }),
+    }
+}
+
+fn make_payload_received_ack(header: &PayloadHeader, offset: i64) -> OfflineFrame {
+    OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+            payload_transfer: Some(PayloadTransferFrame {
+                packet_type: Some(PacketType::Control as i32),
+                payload_header: Some(header.clone()),
+                payload_chunk: None,
+                control_message: Some(ControlMessage {
+                    event: Some(ControlEventType::PayloadReceivedAck as i32),
+                    offset: Some(offset),
+                }),
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+async fn initiate_disconnection(stream: &mut TcpStream, channel: &mut SecureChannel) {
+    let _ = send_encrypted_offline(stream, channel, &make_disconnection_request()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, read_frame(stream)).await {
+            Ok(Ok(raw)) => {
+                if let Ok(offline) = channel.decrypt_frame(&raw) {
+                    if let Some(v1) = offline.v1 {
+                        match OfflineFrameType::try_from(v1.r#type.unwrap_or(0)) {
+                            Ok(OfflineFrameType::KeepAlive) => {
+                                if !v1.keep_alive.and_then(|k| k.ack).unwrap_or(false) {
+                                    let _ = send_encrypted_offline(
+                                        stream,
+                                        channel,
+                                        &make_keepalive_ack(),
+                                    )
+                                    .await;
+                                }
+                            }
+                            Ok(OfflineFrameType::Disconnection) => {
+                                if v1
+                                    .disconnection
+                                    .as_ref()
+                                    .and_then(|d| d.ack_safe_to_disconnect)
+                                    .unwrap_or(false)
+                                {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
     }
 }
 
@@ -595,9 +673,18 @@ where
                     .as_ref()
                     .and_then(|d| d.request_safe_to_disconnect)
                     .unwrap_or(false)
+                    && !v1
+                        .disconnection
+                        .as_ref()
+                        .and_then(|d| d.ack_safe_to_disconnect)
+                        .unwrap_or(false)
                 {
-                    let _ = send_encrypted_offline(&mut stream, &mut channel, &make_disconnection())
-                        .await;
+                    let _ = send_encrypted_offline(
+                        &mut stream,
+                        &mut channel,
+                        &make_disconnection_ack(),
+                    )
+                    .await;
                 }
                 break;
             }
@@ -647,14 +734,15 @@ where
                             if text_payload_ids.remove(&pid).is_some() {
                                 let text = String::from_utf8_lossy(&full).to_string();
                                 info!("Received text payload ({} chars)", text.len());
+                                let _ = send_encrypted_offline(
+                                    &mut stream,
+                                    &mut channel,
+                                    &make_payload_received_ack(&header, full.len() as i64),
+                                )
+                                .await;
                                 completed_texts.push(text);
                                 if files_map.is_empty() && text_payload_ids.is_empty() {
-                                    let _ = send_encrypted_offline(
-                                        &mut stream,
-                                        &mut channel,
-                                        &make_disconnection(),
-                                    )
-                                    .await;
+                                    initiate_disconnection(&mut stream, &mut channel).await;
                                     break;
                                 }
                             } else if let Ok(sframe) = SharingFrame::decode(full.as_slice()) {
@@ -711,6 +799,7 @@ where
                                                             file: None,
                                                             total_size: fsize,
                                                             received: 0,
+                                                            last_acked: 0,
                                                         },
                                                     );
                                                 }
@@ -835,6 +924,18 @@ where
                                 f.write_all(body).await?;
                                 inc.received = inc.received.saturating_add(body.len() as u64);
                                 bytes_received = bytes_received.saturating_add(body.len() as u64);
+                                if !is_last
+                                    && inc.received.saturating_sub(inc.last_acked)
+                                        >= PAYLOAD_ACK_INTERVAL
+                                {
+                                    let ack = make_payload_received_ack(
+                                        &header,
+                                        inc.received as i64,
+                                    );
+                                    let _ = send_encrypted_offline(&mut stream, &mut channel, &ack)
+                                        .await;
+                                    inc.last_acked = inc.received;
+                                }
                                 if total_inbound_bytes > 0
                                     && (last_progress_emit.elapsed() >= Duration::from_millis(100)
                                         || bytes_received >= total_inbound_bytes)
@@ -856,6 +957,15 @@ where
                                     if let Some(mut f) = finished.file.take() {
                                         f.flush().await?;
                                     }
+                                    let _ = send_encrypted_offline(
+                                        &mut stream,
+                                        &mut channel,
+                                        &make_payload_received_ack(
+                                            &header,
+                                            finished.received as i64,
+                                        ),
+                                    )
+                                    .await;
                                     info!(
                                         "Saved file {} ({} / {} bytes)",
                                         finished.path.display(),
@@ -865,12 +975,7 @@ where
                                     completed_files.push(finished.path);
                                 }
                                 if files_map.is_empty() && text_payload_ids.is_empty() {
-                                    let _ = send_encrypted_offline(
-                                        &mut stream,
-                                        &mut channel,
-                                        &make_disconnection(),
-                                    )
-                                    .await;
+                                    initiate_disconnection(&mut stream, &mut channel).await;
                                     break;
                                 }
                             }
@@ -1321,6 +1426,7 @@ where
     let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
     let peer_label = addr.to_string();
     let mut bytes_sent: u64 = 0;
+    let mut pending_acks: HashMap<i64, u64> = HashMap::new();
     for (pid, path, size) in file_entries {
         let mut f = File::open(&path).await?;
         let fname = path
@@ -1362,6 +1468,7 @@ where
                 send_encrypted_offline(&mut stream, &mut channel, &last_frame)
                     .await
                     .context("[stage: send file LAST_CHUNK]")?;
+                pending_acks.insert(pid, offset);
                 break;
             }
             let data_frame = OfflineFrame {
@@ -1456,15 +1563,23 @@ where
         send_encrypted_offline(&mut stream, &mut channel, &last)
             .await
             .context("[stage: send text LAST_CHUNK]")?;
+        pending_acks.insert(pid, total as u64);
         bytes_sent += total as u64;
     }
 
-    // Wait up to 10s for receiver to finish processing & send Disconnection (or close cleanly)
-    let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // Wait for final PayloadReceivedAck for every payload, then exchange Disconnection
+    let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let remaining = disconnect_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            let _ = send_encrypted_offline(&mut stream, &mut channel, &make_disconnection()).await;
+            if pending_acks.is_empty() {
+                let _ = send_encrypted_offline(
+                    &mut stream,
+                    &mut channel,
+                    &make_disconnection_request(),
+                )
+                .await;
+            }
             break;
         }
         match tokio::time::timeout(remaining, read_frame(&mut stream)).await {
@@ -1472,6 +1587,38 @@ where
                 if let Ok(offline) = channel.decrypt_frame(&raw) {
                     if let Some(v1) = offline.v1 {
                         match OfflineFrameType::try_from(v1.r#type.unwrap_or(0)) {
+                            Ok(OfflineFrameType::PayloadTransfer) => {
+                                if let Some(pt) = v1.payload_transfer {
+                                    if pt.packet_type == Some(PacketType::Control as i32) {
+                                        if let Some(cm) = pt.control_message {
+                                            match ControlEventType::try_from(cm.event.unwrap_or(0))
+                                            {
+                                                Ok(ControlEventType::PayloadReceivedAck) => {
+                                                    let pid = pt
+                                                        .payload_header
+                                                        .as_ref()
+                                                        .and_then(|h| h.id)
+                                                        .unwrap_or(0);
+                                                    let ack_off =
+                                                        cm.offset.unwrap_or(0).max(0) as u64;
+                                                    if pending_acks
+                                                        .get(&pid)
+                                                        .copied()
+                                                        .is_some_and(|exp| ack_off >= exp)
+                                                    {
+                                                        pending_acks.remove(&pid);
+                                                    }
+                                                }
+                                                Ok(ControlEventType::PayloadError)
+                                                | Ok(ControlEventType::PayloadCanceled) => {
+                                                    bail!("Peer reported payload error or cancellation");
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             Ok(OfflineFrameType::KeepAlive) => {
                                 if !v1.keep_alive.and_then(|k| k.ack).unwrap_or(false) {
                                     let _ = send_encrypted_offline(
@@ -1483,12 +1630,19 @@ where
                                 }
                             }
                             Ok(OfflineFrameType::Disconnection) => {
-                                let _ = send_encrypted_offline(
-                                    &mut stream,
-                                    &mut channel,
-                                    &make_disconnection(),
-                                )
-                                .await;
+                                if v1
+                                    .disconnection
+                                    .as_ref()
+                                    .and_then(|d| d.request_safe_to_disconnect)
+                                    .unwrap_or(false)
+                                {
+                                    let _ = send_encrypted_offline(
+                                        &mut stream,
+                                        &mut channel,
+                                        &make_disconnection_ack(),
+                                    )
+                                    .await;
+                                }
                                 break;
                             }
                             _ => {}
@@ -1497,15 +1651,28 @@ where
                 }
             }
             Ok(Err(_)) => {
-                // Receiver closed socket cleanly after receiving all files.
+                // Receiver closed socket.
                 break;
             }
             Err(_) => {
-                let _ =
-                    send_encrypted_offline(&mut stream, &mut channel, &make_disconnection()).await;
+                if pending_acks.is_empty() {
+                    let _ = send_encrypted_offline(
+                        &mut stream,
+                        &mut channel,
+                        &make_disconnection_request(),
+                    )
+                    .await;
+                }
                 break;
             }
         }
+    }
+
+    if !pending_acks.is_empty() {
+        bail!(
+            "Transfer failed: peer did not acknowledge {} payload(s)",
+            pending_acks.len()
+        );
     }
 
     Ok(SentTransfer {

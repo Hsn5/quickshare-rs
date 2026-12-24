@@ -264,8 +264,40 @@ async fn e2e_outbound_handles_paired_key_result_before_encryption() {
         write_frame(&mut stream, &e).await.unwrap();
         write_frame(&mut stream, &f).await.unwrap();
 
-        let _txt1 = read_frame(&mut stream).await.unwrap();
+        let txt1_raw = read_frame(&mut stream).await.unwrap();
+        let txt1 = ch.decrypt_frame(&txt1_raw).unwrap();
         let _txt2 = read_frame(&mut stream).await.unwrap();
+
+        let txt_hdr = txt1.v1.unwrap().payload_transfer.unwrap().payload_header.unwrap();
+        let ack_frame = OfflineFrame {
+            version: Some(OfflineVersion::V1 as i32),
+            v1: Some(OfflineV1Frame {
+                r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::Control as i32),
+                    payload_header: Some(txt_hdr),
+                    payload_chunk: None,
+                    control_message: Some(quickshare_rs::proto::offline::ControlMessage {
+                        event: Some(quickshare_rs::proto::offline::ControlEventType::PayloadReceivedAck as i32),
+                        offset: Some(2),
+                    }),
+                }),
+                ..Default::default()
+            }),
+        };
+        write_frame(&mut stream, &ch.encrypt_frame(&ack_frame).unwrap()).await.unwrap();
+        let disc = OfflineFrame {
+            version: Some(OfflineVersion::V1 as i32),
+            v1: Some(OfflineV1Frame {
+                r#type: Some(OfflineFrameType::Disconnection as i32),
+                disconnection: Some(quickshare_rs::proto::offline::DisconnectionFrame {
+                    request_safe_to_disconnect: Some(true),
+                    ack_safe_to_disconnect: Some(false),
+                }),
+                ..Default::default()
+            }),
+        };
+        write_frame(&mut stream, &ch.encrypt_frame(&disc).unwrap()).await.unwrap();
     });
 
     let cfg = SessionConfig {
@@ -276,5 +308,164 @@ async fn e2e_outbound_handles_paired_key_result_before_encryption() {
         .await
         .unwrap();
     assert_eq!(sent.bytes_sent, 2);
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_outbound_fails_without_final_payload_ack() {
+    use prost::Message;
+    use quickshare_rs::crypto::Ukey2ServerHandshake;
+    use quickshare_rs::proto::offline::{
+        ConnectionResponseFrame, OfflineFrame, OfflineFrameType, OfflineV1Frame, OfflineVersion,
+        PacketType, PayloadChunk, PayloadHeader, PayloadTransferFrame, PayloadType, ResponseStatus,
+        CHUNK_FLAG_LAST,
+    };
+    use quickshare_rs::proto::sharing::{
+        PairedKeyEncryptionFrame, PairedKeyResultFrame, PairedKeyResultStatus,
+        SharingConnectionResponseFrame, SharingFrame, SharingFrameType, SharingResponseStatus,
+        SharingV1Frame, SharingVersion,
+    };
+    use quickshare_rs::session::{read_frame, write_frame};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _req = read_frame(&mut stream).await.unwrap();
+        let client_init = read_frame(&mut stream).await.unwrap();
+        let (hs, server_init) = Ukey2ServerHandshake::accept_client_init(&client_init).unwrap();
+        write_frame(&mut stream, &server_init).await.unwrap();
+        let client_finish = read_frame(&mut stream).await.unwrap();
+        let mut ch = hs.finish(&client_finish).unwrap();
+
+        let _peer_resp = read_frame(&mut stream).await.unwrap();
+        let resp = OfflineFrame {
+            version: Some(OfflineVersion::V1 as i32),
+            v1: Some(OfflineV1Frame {
+                r#type: Some(OfflineFrameType::ConnectionResponse as i32),
+                connection_response: Some(ConnectionResponseFrame {
+                    status: Some(0),
+                    response: Some(ResponseStatus::Accept as i32),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        write_frame(&mut stream, &resp.encode_to_vec()).await.unwrap();
+
+        let _raw_pke = read_frame(&mut stream).await.unwrap();
+        let _raw_pke_last = read_frame(&mut stream).await.unwrap();
+
+        let send_sharing = |ch: &mut quickshare_rs::crypto::SecureChannel, sf: SharingFrame, pid: i64| {
+            let bytes = sf.encode_to_vec();
+            let hdr = PayloadHeader {
+                id: Some(pid),
+                r#type: Some(PayloadType::Bytes as i32),
+                total_size: Some(bytes.len() as i64),
+                is_sensitive: Some(false),
+                ..Default::default()
+            };
+            let f1 = OfflineFrame {
+                version: Some(OfflineVersion::V1 as i32),
+                v1: Some(OfflineV1Frame {
+                    r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PacketType::Data as i32),
+                        payload_header: Some(hdr.clone()),
+                        payload_chunk: Some(PayloadChunk {
+                            flags: Some(0),
+                            offset: Some(0),
+                            body: Some(bytes),
+                            index: None,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            let f2 = OfflineFrame {
+                version: Some(OfflineVersion::V1 as i32),
+                v1: Some(OfflineV1Frame {
+                    r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PacketType::Data as i32),
+                        payload_header: Some(hdr),
+                        payload_chunk: Some(PayloadChunk {
+                            flags: Some(CHUNK_FLAG_LAST),
+                            offset: Some(0),
+                            body: Some(Vec::new()),
+                            index: None,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            (ch.encrypt_frame(&f1).unwrap(), ch.encrypt_frame(&f2).unwrap())
+        };
+
+        let pkr = SharingFrame {
+            version: Some(SharingVersion::V1 as i32),
+            v1: Some(SharingV1Frame {
+                r#type: Some(SharingFrameType::PairedKeyResult as i32),
+                paired_key_result: Some(PairedKeyResultFrame {
+                    status: Some(PairedKeyResultStatus::Unable as i32),
+                    os_type: None,
+                }),
+                ..Default::default()
+            }),
+        };
+        let (a, b) = send_sharing(&mut ch, pkr, 201);
+        write_frame(&mut stream, &a).await.unwrap();
+        write_frame(&mut stream, &b).await.unwrap();
+
+        let pke = SharingFrame {
+            version: Some(SharingVersion::V1 as i32),
+            v1: Some(SharingV1Frame {
+                r#type: Some(SharingFrameType::PairedKeyEncryption as i32),
+                paired_key_encryption: Some(PairedKeyEncryptionFrame {
+                    signed_data: Some(vec![1; 72]),
+                    secret_id_hash: Some(vec![2; 6]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        let (c, d) = send_sharing(&mut ch, pke, 202);
+        write_frame(&mut stream, &c).await.unwrap();
+        write_frame(&mut stream, &d).await.unwrap();
+
+        // Client replies PairedKeyResult + IntroductionFrame
+        let _r1 = read_frame(&mut stream).await.unwrap();
+        let _r1l = read_frame(&mut stream).await.unwrap();
+        let _r2 = read_frame(&mut stream).await.unwrap();
+        let _r2l = read_frame(&mut stream).await.unwrap();
+
+        let acc = SharingFrame {
+            version: Some(SharingVersion::V1 as i32),
+            v1: Some(SharingV1Frame {
+                r#type: Some(SharingFrameType::Response as i32),
+                connection_response: Some(SharingConnectionResponseFrame {
+                    status: Some(SharingResponseStatus::Accept as i32),
+                }),
+                ..Default::default()
+            }),
+        };
+        let (e, f) = send_sharing(&mut ch, acc, 203);
+        write_frame(&mut stream, &e).await.unwrap();
+        write_frame(&mut stream, &f).await.unwrap();
+
+        let _txt1 = read_frame(&mut stream).await.unwrap();
+        let _txt2 = read_frame(&mut stream).await.unwrap();
+        // Close without sending PayloadReceivedAck
+    });
+
+    let cfg = SessionConfig {
+        prefer_p2p: false,
+        ..Default::default()
+    };
+    let res = run_outbound_session(addr, OutboundPayload::Text("ok".into()), &cfg).await;
+    assert!(res.is_err(), "outbound must fail if final PayloadReceivedAck is missing");
     server_task.await.unwrap();
 }
