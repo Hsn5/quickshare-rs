@@ -51,6 +51,7 @@ struct DaemonState {
     scanning: bool,
     sending: bool,
     send_stage: Option<String>,
+    last_warning: Option<String>,
     active_transfer: Option<TransferProgress>,
     peers: Vec<DiscoveredPeer>,
     queued_files: Vec<PathBuf>,
@@ -129,6 +130,7 @@ pub async fn run_daemon(port: Option<u16>) -> Result<()> {
         scanning: false,
         sending: false,
         send_stage: None,
+        last_warning: None,
         active_transfer: None,
         peers: Vec::new(),
         queued_files: Vec::new(),
@@ -561,10 +563,20 @@ fn start_receiver_task(ctx: &DaemonCtx) {
                                         if st.recent.len() > 50 {
                                             st.recent.truncate(50);
                                         }
-                                        st.push_log(format!(
-                                            "Received from '{}' [PIN {}] (p2p={}): {} file(s), {} text(s)",
-                                            done.remote_name, done.pin_code, done.upgraded_to_p2p, done.files.len(), done.texts.len()
-                                        ));
+                                        if let Some(ref perr) = done.partial_error {
+                                            let wmsg = format!(
+                                                "Partial transfer ({} file(s) saved): {}",
+                                                done.files.len(),
+                                                perr
+                                            );
+                                            st.last_warning = Some(wmsg.clone());
+                                            st.push_log(wmsg);
+                                        } else {
+                                            st.push_log(format!(
+                                                "Received from '{}' [PIN {}] (p2p={}): {} file(s), {} text(s)",
+                                                done.remote_name, done.pin_code, done.upgraded_to_p2p, done.files.len(), done.texts.len()
+                                            ));
+                                        }
                                         drop(st);
                                         c_done.bump();
                                     }
@@ -1030,6 +1042,7 @@ fn serialize_state_json(st: &DaemonState) -> String {
     out.push_str(&format!("\"scanning\":{},", st.scanning));
     out.push_str(&format!("\"sending\":{},", st.sending));
     out.push_str(&format!("\"send_stage\":{},", json_opt_str(st.send_stage.as_deref())));
+    out.push_str(&format!("\"last_warning\":{},", json_opt_str(st.last_warning.as_deref())));
     out.push_str(&format!("\"startup_enabled\":{},", st.startup_enabled));
 
     out.push_str("\"config\":{");

@@ -584,3 +584,274 @@ async fn e2e_bwu_rejects_mismatched_endpoint_id() {
     let _ = recv_task.await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn e2e_partial_transfer_cleans_part_and_reports_landed_files() {
+    use prost::Message;
+    use quickshare_rs::crypto::Ukey2ClientHandshake;
+    use quickshare_rs::proto::offline::*;
+    use quickshare_rs::proto::sharing::*;
+    use quickshare_rs::session::{read_frame, write_frame};
+
+    let tmp_dir = std::env::temp_dir().join("quickshare_rs_e2e_partial");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let recv_cfg = SessionConfig {
+        device_name: "Receiver-Partial".into(),
+        device_type: DeviceType::Laptop,
+        prefer_p2p: false,
+        os_wifi_connect: false,
+        direct_ap: None,
+    };
+    let out_dir = tmp_dir.join("out");
+    let out_dir_c = out_dir.clone();
+    let recv_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        run_inbound_session(stream, &out_dir_c, &recv_cfg, None, |_, _, _| true)
+            .await
+            .unwrap()
+    });
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::ConnectionRequest as i32),
+            connection_request: Some(ConnectionRequestFrame {
+                endpoint_id: Some("PART".into()),
+                endpoint_name: Some("Sender".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &req.encode_to_vec()).await.unwrap();
+
+    let (hs, cinit) = Ukey2ClientHandshake::start().unwrap();
+    write_frame(&mut stream, &cinit).await.unwrap();
+    let sinit = read_frame(&mut stream).await.unwrap();
+    let (cfin, mut ch) = hs.finish(&sinit).unwrap();
+    write_frame(&mut stream, &cfin).await.unwrap();
+
+    let acc = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::ConnectionResponse as i32),
+            connection_response: Some(ConnectionResponseFrame {
+                status: Some(0),
+                response: Some(ResponseStatus::Accept as i32),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &acc.encode_to_vec()).await.unwrap();
+    let _peer_resp = read_frame(&mut stream).await.unwrap();
+
+    // Read receiver's PairedKeyEncryption
+    let pke1 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&pke1).unwrap();
+    let pke2 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&pke2).unwrap();
+
+    let send_bytes_payload =
+        |ch: &mut quickshare_rs::crypto::SecureChannel, sf: SharingFrame, pid: i64| {
+            let bytes = sf.encode_to_vec();
+            let hdr = PayloadHeader {
+                id: Some(pid),
+                r#type: Some(PayloadType::Bytes as i32),
+                total_size: Some(bytes.len() as i64),
+                is_sensitive: Some(false),
+                ..Default::default()
+            };
+            let f1 = OfflineFrame {
+                version: Some(OfflineVersion::V1 as i32),
+                v1: Some(OfflineV1Frame {
+                    r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PacketType::Data as i32),
+                        payload_header: Some(hdr.clone()),
+                        payload_chunk: Some(PayloadChunk {
+                            flags: Some(0),
+                            offset: Some(0),
+                            body: Some(bytes),
+                            index: None,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            let f2 = OfflineFrame {
+                version: Some(OfflineVersion::V1 as i32),
+                v1: Some(OfflineV1Frame {
+                    r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PacketType::Data as i32),
+                        payload_header: Some(hdr),
+                        payload_chunk: Some(PayloadChunk {
+                            flags: Some(CHUNK_FLAG_LAST),
+                            offset: Some(0),
+                            body: Some(Vec::new()),
+                            index: None,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            (ch.encrypt_frame(&f1).unwrap(), ch.encrypt_frame(&f2).unwrap())
+        };
+
+    // Send PairedKeyEncryption + Introduction with 2 files
+    let pke = SharingFrame {
+        version: Some(SharingVersion::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(SharingFrameType::PairedKeyEncryption as i32),
+            paired_key_encryption: Some(PairedKeyEncryptionFrame {
+                signed_data: Some(vec![1; 72]),
+                secret_id_hash: Some(vec![2; 6]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let (a, b) = send_bytes_payload(&mut ch, pke, 1);
+    write_frame(&mut stream, &a).await.unwrap();
+    write_frame(&mut stream, &b).await.unwrap();
+
+    // Read receiver's PairedKeyResult
+    let r1 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&r1).unwrap();
+    let r2 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&r2).unwrap();
+
+    let intro = SharingFrame {
+        version: Some(SharingVersion::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(SharingFrameType::Introduction as i32),
+            introduction: Some(IntroductionFrame {
+                file_metadata: vec![
+                    FileMetadata {
+                        name: Some("good.txt".into()),
+                        r#type: Some(FileType::Document as i32),
+                        payload_id: Some(1001),
+                        size: Some(5),
+                        mime_type: Some("text/plain".into()),
+                        id: Some(1),
+                        parent_folder: None,
+                    },
+                    FileMetadata {
+                        name: Some("broken.txt".into()),
+                        r#type: Some(FileType::Document as i32),
+                        payload_id: Some(1002),
+                        size: Some(100),
+                        mime_type: Some("text/plain".into()),
+                        id: Some(2),
+                        parent_folder: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let (c, d) = send_bytes_payload(&mut ch, intro, 2);
+    write_frame(&mut stream, &c).await.unwrap();
+    write_frame(&mut stream, &d).await.unwrap();
+
+    // Read receiver's Accept response
+    let acc1 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&acc1).unwrap();
+    let acc2 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&acc2).unwrap();
+
+    // Send good.txt completely (5 bytes)
+    let hdr1 = PayloadHeader {
+        id: Some(1001),
+        r#type: Some(PayloadType::File as i32),
+        total_size: Some(5),
+        file_name: Some("good.txt".into()),
+        ..Default::default()
+    };
+    let g1 = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+            payload_transfer: Some(PayloadTransferFrame {
+                packet_type: Some(PacketType::Data as i32),
+                payload_header: Some(hdr1.clone()),
+                payload_chunk: Some(PayloadChunk {
+                    flags: Some(0),
+                    offset: Some(0),
+                    body: Some(b"hello".to_vec()),
+                    index: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let g2 = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+            payload_transfer: Some(PayloadTransferFrame {
+                packet_type: Some(PacketType::Data as i32),
+                payload_header: Some(hdr1),
+                payload_chunk: Some(PayloadChunk {
+                    flags: Some(CHUNK_FLAG_LAST),
+                    offset: Some(5),
+                    body: Some(Vec::new()),
+                    index: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &ch.encrypt_frame(&g1).unwrap()).await.unwrap();
+    write_frame(&mut stream, &ch.encrypt_frame(&g2).unwrap()).await.unwrap();
+
+    // Send broken.txt truncated (only 3 of 100 bytes), then drop socket
+    let hdr2 = PayloadHeader {
+        id: Some(1002),
+        r#type: Some(PayloadType::File as i32),
+        total_size: Some(100),
+        file_name: Some("broken.txt".into()),
+        ..Default::default()
+    };
+    let b1 = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+            payload_transfer: Some(PayloadTransferFrame {
+                packet_type: Some(PacketType::Data as i32),
+                payload_header: Some(hdr2),
+                payload_chunk: Some(PayloadChunk {
+                    flags: Some(0),
+                    offset: Some(0),
+                    body: Some(b"abc".to_vec()),
+                    index: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &ch.encrypt_frame(&b1).unwrap()).await.unwrap();
+    drop(stream);
+
+    let recvd = recv_task.await.unwrap();
+    assert_eq!(recvd.files.len(), 1);
+    assert_eq!(std::fs::read(&recvd.files[0]).unwrap(), b"hello");
+    assert!(!out_dir.join("broken.txt").exists());
+    assert!(!out_dir.join("broken.txt.part").exists());
+    assert!(recvd.partial_error.is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

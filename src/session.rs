@@ -69,6 +69,7 @@ pub struct ReceivedTransfer {
     pub files: Vec<PathBuf>,
     pub texts: Vec<String>,
     pub upgraded_to_p2p: bool,
+    pub partial_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,10 +126,24 @@ pub fn make_progress(
 #[derive(Debug)]
 struct IncomingFile {
     path: PathBuf,
+    part_path: PathBuf,
     file: Option<File>,
     total_size: u64,
     received: u64,
     last_acked: u64,
+}
+
+fn make_part_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+async fn cleanup_part_files(files_map: &mut HashMap<i64, IncomingFile>) {
+    for (_, mut inc) in files_map.drain() {
+        drop(inc.file.take());
+        let _ = fs::remove_file(&inc.part_path).await;
+    }
 }
 
 /// Read a 4-byte big-endian length-prefixed frame.
@@ -333,6 +348,25 @@ fn make_payload_received_ack(header: &PayloadHeader, offset: i64) -> OfflineFram
                 payload_chunk: None,
                 control_message: Some(ControlMessage {
                     event: Some(ControlEventType::PayloadReceivedAck as i32),
+                    offset: Some(offset),
+                }),
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+fn make_payload_error(header: &PayloadHeader, offset: i64) -> OfflineFrame {
+    OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+            payload_transfer: Some(PayloadTransferFrame {
+                packet_type: Some(PacketType::Control as i32),
+                payload_header: Some(header.clone()),
+                payload_chunk: None,
+                control_message: Some(ControlMessage {
+                    event: Some(ControlEventType::PayloadError as i32),
                     offset: Some(offset),
                 }),
             }),
@@ -731,6 +765,7 @@ where
     let mut text_payload_ids: HashMap<i64, String> = HashMap::new();
     let mut completed_files: Vec<PathBuf> = Vec::new();
     let mut completed_texts: Vec<String> = Vec::new();
+    let mut partial_errors: Vec<String> = Vec::new();
     let mut accepted_transfer = false;
     let mut total_inbound_bytes: u64 = 0;
     let mut bytes_received: u64 = 0;
@@ -741,7 +776,8 @@ where
     keepalive_ticker.tick().await;
     let mut last_peer_activity = tokio::time::Instant::now();
 
-    loop {
+    let loop_res: Result<()> = async {
+        loop {
         // Expire short-lived upgrade listener if its window has elapsed
         if let Some((_, _, deadline)) = pending_upgrade_listener.as_ref() {
             if tokio::time::Instant::now() >= *deadline {
@@ -993,10 +1029,12 @@ where
                                                         dest.display(),
                                                         fsize
                                                     ));
+                                                    let part_path = make_part_path(&dest);
                                                     files_map.insert(
                                                         fpid,
                                                         IncomingFile {
                                                             path: dest,
+                                                            part_path,
                                                             file: None,
                                                             total_size: fsize,
                                                             received: 0,
@@ -1078,7 +1116,7 @@ where
                                                     recv_started = Some(Instant::now());
                                                     for inc in files_map.values_mut() {
                                                         inc.file = Some(
-                                                            File::create(&inc.path).await?,
+                                                            File::create(&inc.part_path).await?,
                                                         );
                                                     }
                                                     SharingResponseStatus::Accept
@@ -1162,22 +1200,44 @@ where
                                     if let Some(mut f) = finished.file.take() {
                                         f.flush().await?;
                                     }
-                                    let _ = send_encrypted_offline(
-                                        &mut stream,
-                                        &mut channel,
-                                        &make_payload_received_ack(
-                                            &header,
-                                            finished.received as i64,
-                                        ),
-                                    )
-                                    .await;
-                                    info!(
-                                        "Saved file {} ({} / {} bytes)",
-                                        finished.path.display(),
-                                        finished.received,
-                                        finished.total_size
-                                    );
-                                    completed_files.push(finished.path);
+                                    if finished.received == finished.total_size {
+                                        fs::rename(&finished.part_path, &finished.path).await?;
+                                        let _ = send_encrypted_offline(
+                                            &mut stream,
+                                            &mut channel,
+                                            &make_payload_received_ack(
+                                                &header,
+                                                finished.received as i64,
+                                            ),
+                                        )
+                                        .await;
+                                        info!(
+                                            "Saved file {} ({} / {} bytes)",
+                                            finished.path.display(),
+                                            finished.received,
+                                            finished.total_size
+                                        );
+                                        completed_files.push(finished.path);
+                                    } else {
+                                        let _ = fs::remove_file(&finished.part_path).await;
+                                        let _ = send_encrypted_offline(
+                                            &mut stream,
+                                            &mut channel,
+                                            &make_payload_error(
+                                                &header,
+                                                finished.received as i64,
+                                            ),
+                                        )
+                                        .await;
+                                        let msg = format!(
+                                            "Size mismatch for {}: received {} of {} bytes",
+                                            finished.path.display(),
+                                            finished.received,
+                                            finished.total_size
+                                        );
+                                        warn!("{msg}");
+                                        partial_errors.push(msg);
+                                    }
                                 }
                                 if files_map.is_empty() && text_payload_ids.is_empty() {
                                     initiate_disconnection(&mut stream, &mut channel).await;
@@ -1191,7 +1251,41 @@ where
             }
             _ => {}
         }
+        }
+        Ok(())
     }
+    .await;
+
+    if !files_map.is_empty() && loop_res.is_ok() {
+        let incomplete_names: Vec<String> = files_map
+            .values()
+            .map(|f| {
+                f.path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".to_string())
+            })
+            .collect();
+        partial_errors.push(format!(
+            "Incomplete file(s) aborted: {}",
+            incomplete_names.join(", ")
+        ));
+    }
+    cleanup_part_files(&mut files_map).await;
+
+    if let Err(e) = loop_res {
+        partial_errors.push(format!("{e:#}"));
+    }
+
+    let partial_error = if partial_errors.is_empty() {
+        None
+    } else {
+        let combined = partial_errors.join("; ");
+        if completed_files.is_empty() && completed_texts.is_empty() {
+            bail!("{combined}");
+        }
+        Some(combined)
+    };
 
     Ok(ReceivedTransfer {
         remote_name,
@@ -1200,6 +1294,7 @@ where
         files: completed_files,
         texts: completed_texts,
         upgraded_to_p2p,
+        partial_error,
     })
 }
 

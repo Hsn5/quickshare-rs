@@ -111,6 +111,7 @@ namespace QuickShareUI
         private string _selectedTarget = "";
         private int _lastRecentCount = -1;
         private string _lastQrKey = "";
+        private string _lastWarning = null;
 
         // Root & Chrome Controls
         private Grid _rootGrid;
@@ -721,6 +722,12 @@ namespace QuickShareUI
             bool scanning = Convert.ToBoolean(st["scanning"]);
             bool sending = Convert.ToBoolean(st["sending"]);
             string sendStage = st["send_stage"] as string;
+            string lastWarn = st.ContainsKey("last_warning") ? st["last_warning"] as string : null;
+            if (!string.IsNullOrEmpty(lastWarn) && lastWarn != _lastWarning)
+            {
+                _lastWarning = lastWarn;
+                ShowToast(lastWarn, true);
+            }
 
             // Sidebar status card
             _statusDot.Fill = running ? _accentEmerald : _textFaint;
