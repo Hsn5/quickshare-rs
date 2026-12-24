@@ -471,3 +471,116 @@ async fn e2e_outbound_fails_without_final_payload_ack() {
     assert!(res.is_err(), "outbound must fail if final PayloadReceivedAck is missing");
     server_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn e2e_bwu_rejects_mismatched_endpoint_id() {
+    use prost::Message;
+    use quickshare_rs::crypto::Ukey2ClientHandshake;
+    use quickshare_rs::proto::offline::*;
+    use quickshare_rs::session::{read_frame, write_frame};
+
+    let tmp_dir = std::env::temp_dir().join("quickshare_rs_e2e_bwu_auth");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let recv_cfg = SessionConfig {
+        device_name: "Receiver-Auth".into(),
+        device_type: DeviceType::Laptop,
+        prefer_p2p: true,
+        os_wifi_connect: false,
+        direct_ap: None,
+    };
+    let p2p_bind = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let out_dir = tmp_dir.clone();
+    let recv_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        run_inbound_session(stream, &out_dir, &recv_cfg, p2p_bind, |_, _, _| true).await
+    });
+
+    // Connect as outbound client, complete UKEY2, read BWU UpgradePathAvailable,
+    // and first connect to the upgrade port with a WRONG endpoint_id.
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::ConnectionRequest as i32),
+            connection_request: Some(ConnectionRequestFrame {
+                endpoint_id: Some("REAL".into()),
+                endpoint_name: Some("Sender".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &req.encode_to_vec()).await.unwrap();
+
+    let (hs, cinit) = Ukey2ClientHandshake::start().unwrap();
+    write_frame(&mut stream, &cinit).await.unwrap();
+    let sinit = read_frame(&mut stream).await.unwrap();
+    let (cfin, mut ch) = hs.finish(&sinit).unwrap();
+    write_frame(&mut stream, &cfin).await.unwrap();
+
+    let acc = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::ConnectionResponse as i32),
+            connection_response: Some(ConnectionResponseFrame {
+                status: Some(0),
+                response: Some(ResponseStatus::Accept as i32),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &acc.encode_to_vec()).await.unwrap();
+    let _peer_resp = read_frame(&mut stream).await.unwrap();
+
+    // Read PairedKeyEncryption (2 frames) then UpgradePathAvailable
+    let pke1 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&pke1).unwrap();
+    let pke2 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&pke2).unwrap();
+    let bwu_raw = read_frame(&mut stream).await.unwrap();
+    let bwu_frame = ch.decrypt_frame(&bwu_raw).unwrap();
+    let bwu = bwu_frame.v1.unwrap().bandwidth_upgrade_negotiation.unwrap();
+    let up_info = bwu.upgrade_path_info.unwrap();
+    let sock = up_info.wifi_lan_socket.unwrap();
+    let up_port = sock.wifi_port.unwrap() as u16;
+    let up_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), up_port);
+
+    // Rogue connection with wrong endpoint_id must NOT receive ClientIntroductionAck
+    let mut rogue = tokio::net::TcpStream::connect(up_addr).await.unwrap();
+    let rogue_intro = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::BandwidthUpgradeNegotiation as i32),
+            bandwidth_upgrade_negotiation: Some(BandwidthUpgradeNegotiationFrame {
+                event_type: Some(BwuEventType::ClientIntroduction as i32),
+                client_introduction: Some(ClientIntroduction {
+                    endpoint_id: Some("EVIL".into()),
+                    supports_disabling_encryption: Some(false),
+                    last_endpoint_id: bwu.client_introduction.and_then(|c| c.last_endpoint_id),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut rogue, &rogue_intro.encode_to_vec()).await.unwrap();
+    let ack_res = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        read_frame(&mut rogue),
+    )
+    .await;
+    assert!(
+        !matches!(ack_res, Ok(Ok(_))),
+        "rogue upgrade socket with wrong endpoint_id must be rejected"
+    );
+
+    drop(stream);
+    let _ = recv_task.await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

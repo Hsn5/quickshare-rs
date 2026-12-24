@@ -178,6 +178,30 @@ pub fn build_p2p_socket_upgrade_frame(ip: Ipv4Addr, port: u16) -> BandwidthUpgra
     }
 }
 
+/// Check whether a BWU upgrade candidate IP is allowed for a session with `peer_ip`.
+pub fn is_allowed_upgrade_addr(peer_ip: IpAddr, candidate_ip: IpAddr, medium: i32) -> bool {
+    if peer_ip.is_loopback() {
+        return candidate_ip.is_loopback();
+    }
+    if candidate_ip.is_loopback() || candidate_ip.is_unspecified() || candidate_ip.is_multicast() {
+        return false;
+    }
+    let same_subnet = match (peer_ip, candidate_ip) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a.octets()[..3] == b.octets()[..3],
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
+        _ => false,
+    };
+    if same_subnet {
+        return true;
+    }
+    if (medium == Medium::WifiDirect as i32 || medium == Medium::WifiHotspot as i32)
+        && classify_ip(candidate_ip) == TransportTier::DirectP2p
+    {
+        return true;
+    }
+    false
+}
+
 /// Extract ordered `(SocketAddr, optional_ssid, optional_password)` upgrade candidates from `UpgradePathInfo`.
 #[derive(Debug, Clone)]
 pub struct UpgradeCandidate {
@@ -391,5 +415,35 @@ mod tests {
         assert_eq!(creds.ssid.as_deref(), Some("DIRECT-QS-TEST"));
         assert_eq!(creds.gateway.as_deref(), Some("192.168.137.1"));
         assert_eq!(creds.port, Some(45555));
+    }
+
+    #[test]
+    fn upgrade_addr_must_match_peer_subnet() {
+        let peer: IpAddr = "192.168.1.42".parse().unwrap();
+        assert!(is_allowed_upgrade_addr(
+            peer,
+            "192.168.1.99".parse().unwrap(),
+            Medium::WifiLan as i32
+        ));
+        assert!(!is_allowed_upgrade_addr(
+            peer,
+            "10.0.0.5".parse().unwrap(),
+            Medium::WifiLan as i32
+        ));
+        assert!(!is_allowed_upgrade_addr(
+            peer,
+            "127.0.0.1".parse().unwrap(),
+            Medium::WifiLan as i32
+        ));
+        assert!(is_allowed_upgrade_addr(
+            peer,
+            "192.168.137.1".parse().unwrap(),
+            Medium::WifiDirect as i32
+        ));
+        assert!(is_allowed_upgrade_addr(
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            Medium::WifiLan as i32
+        ));
     }
 }

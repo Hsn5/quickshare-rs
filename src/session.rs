@@ -16,8 +16,8 @@ use crate::crypto::{SecureChannel, Ukey2ClientHandshake, Ukey2ServerHandshake};
 use crate::mdns::{encode_endpoint_info_bytes, parse_endpoint_info_bytes, DeviceType};
 use crate::p2p::{
     build_medium_metadata, build_p2p_socket_upgrade_frame, build_wifi_direct_upgrade_frame,
-    classify_ip, extract_upgrade_candidate, list_local_interfaces, preferred_local_ip,
-    preferred_mediums, try_join_p2p_wifi, DirectApConfig, TransportTier,
+    classify_ip, extract_upgrade_candidate, is_allowed_upgrade_addr, list_local_interfaces,
+    preferred_local_ip, preferred_mediums, try_join_p2p_wifi, DirectApConfig, TransportTier,
 };
 use crate::proto::offline::{
     BandwidthUpgradeNegotiationFrame, BwuEventType, ClientIntroduction, ClientIntroductionAck,
@@ -521,6 +521,7 @@ where
         .v1
         .and_then(|v| v.connection_request)
         .ok_or_else(|| anyhow!("Missing ConnectionRequestFrame"))?;
+    let peer_endpoint_id = conn_req.endpoint_id.clone();
     let (ka_interval, ka_timeout) = negotiate_keepalive_durations(
         conn_req.keep_alive_interval_millis,
         conn_req.keep_alive_timeout_millis,
@@ -573,6 +574,13 @@ where
         .await
         .context("[stage: inbound ConnectionResponse]")?;
     let peer_resp = OfflineFrame::decode(peer_resp_bytes.as_slice())?;
+    let peer_is_android = peer_resp
+        .v1
+        .as_ref()
+        .and_then(|v| v.connection_response.as_ref())
+        .and_then(|r| r.os_info.as_ref())
+        .and_then(|o| o.r#type)
+        == Some(OsType::Android as i32);
     let peer_accepted = peer_resp
         .v1
         .as_ref()
@@ -689,9 +697,17 @@ where
             None
         };
 
-    let mut pending_upgrade_listener: Option<TcpListener> = None;
+    let mut pending_upgrade_listener: Option<(TcpListener, String, tokio::time::Instant)> = None;
     let mut pending_new_stream: Option<TcpStream> = None;
-    if let Some((listener, bwu, ip, port)) = upgrade_offer {
+    if let Some((listener, mut bwu, ip, port)) = upgrade_offer {
+        let mut token_bytes = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut token_bytes);
+        let upgrade_token = hex::encode(token_bytes);
+        bwu.client_introduction = Some(ClientIntroduction {
+            endpoint_id: None,
+            supports_disabling_encryption: None,
+            last_endpoint_id: Some(upgrade_token.clone()),
+        });
         info!("Offering Direct P2P bandwidth upgrade to {ip}:{port}");
         let bwu_frame = OfflineFrame {
             version: Some(OfflineVersion::V1 as i32),
@@ -702,7 +718,11 @@ where
             }),
         };
         send_encrypted_offline(&mut stream, &mut channel, &bwu_frame).await?;
-        pending_upgrade_listener = Some(listener);
+        pending_upgrade_listener = Some((
+            listener,
+            upgrade_token,
+            tokio::time::Instant::now() + Duration::from_secs(15),
+        ));
     }
 
     // 6. Main encrypted message loop
@@ -722,24 +742,60 @@ where
     let mut last_peer_activity = tokio::time::Instant::now();
 
     loop {
+        // Expire short-lived upgrade listener if its window has elapsed
+        if let Some((_, _, deadline)) = pending_upgrade_listener.as_ref() {
+            if tokio::time::Instant::now() >= *deadline {
+                warn!("BWU upgrade listener expired without authenticated peer connection");
+                pending_upgrade_listener = None;
+            }
+        }
         // If a P2P upgrade listener is active, race incoming upgrade connection against old stream
         let ka_deadline = last_peer_activity + ka_timeout;
-        let raw_msg = if let Some(listener) = pending_upgrade_listener.as_ref() {
+        let raw_msg = if let Some((listener, expected_token, upgrade_deadline)) =
+            pending_upgrade_listener.as_ref()
+        {
             tokio::select! {
+                _ = tokio::time::sleep_until(*upgrade_deadline) => {
+                    warn!("BWU upgrade listener window elapsed");
+                    pending_upgrade_listener = None;
+                    continue;
+                }
                 res = listener.accept() => {
                     let (mut new_stream, peer_addr) = res?;
                     info!("Accepted P2P upgrade socket from {peer_addr}");
-                    // Expect ClientIntroduction on new socket
-                    let intro_raw = read_frame_timed(&mut new_stream, IDLE_READ_TIMEOUT).await?;
-                    let intro_frame = OfflineFrame::decode(intro_raw.as_slice())?;
-                    let is_intro = intro_frame
+                    // Expect authenticated ClientIntroduction on new socket
+                    let Ok(intro_raw) = read_frame_timed(&mut new_stream, Duration::from_secs(5)).await else {
+                        warn!("Rejected upgrade socket from {peer_addr}: failed to read ClientIntroduction");
+                        continue;
+                    };
+                    let Ok(intro_frame) = OfflineFrame::decode(intro_raw.as_slice()) else {
+                        warn!("Rejected upgrade socket from {peer_addr}: invalid OfflineFrame");
+                        continue;
+                    };
+                    let client_intro = intro_frame
                         .v1
                         .as_ref()
                         .and_then(|v| v.bandwidth_upgrade_negotiation.as_ref())
-                        .map(|b| b.event_type == Some(BwuEventType::ClientIntroduction as i32))
-                        .unwrap_or(false);
-                    if !is_intro {
-                        bail!("Expected ClientIntroduction on upgrade socket");
+                        .filter(|b| b.event_type == Some(BwuEventType::ClientIntroduction as i32))
+                        .and_then(|b| b.client_introduction.as_ref());
+                    let Some(client_intro) = client_intro else {
+                        warn!("Rejected upgrade socket from {peer_addr}: expected ClientIntroduction");
+                        continue;
+                    };
+                    if let Some(expected_ep) = peer_endpoint_id.as_deref() {
+                        if client_intro.endpoint_id.as_deref() != Some(expected_ep) {
+                            warn!(
+                                "Rejected upgrade socket from {peer_addr}: endpoint_id mismatch (expected {expected_ep}, got {:?})",
+                                client_intro.endpoint_id
+                            );
+                            continue;
+                        }
+                    }
+                    if !peer_is_android
+                        && client_intro.last_endpoint_id.as_deref() != Some(expected_token.as_str())
+                    {
+                        warn!("Rejected upgrade socket from {peer_addr}: upgrade token mismatch");
+                        continue;
                     }
                     let ack_frame = OfflineFrame {
                         version: Some(OfflineVersion::V1 as i32),
@@ -841,8 +897,12 @@ where
                             info!("Swapped active transport to Direct P2P channel");
                         }
                     } else if bwu.event_type == Some(BwuEventType::UpgradePathAvailable as i32) {
+                        let peer_sa = stream.peer_addr().unwrap_or_else(|_| {
+                            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+                        });
                         if let Some(new_stream) =
-                            handle_upgrade_path_available(&local_endpoint_id, &bwu, cfg).await
+                            handle_upgrade_path_available(&local_endpoint_id, peer_sa, &bwu, cfg)
+                                .await
                         {
                             let last_write = make_bwu_last_write();
                             let _ = send_encrypted_offline(&mut stream, &mut channel, &last_write)
@@ -1346,7 +1406,7 @@ where
                 if let Some(bwu) = v1.bandwidth_upgrade_negotiation {
                     if bwu.event_type == Some(BwuEventType::UpgradePathAvailable as i32) {
                         if let Some(new_stream) =
-                            handle_upgrade_path_available(&endpoint_id, &bwu, cfg).await
+                            handle_upgrade_path_available(&endpoint_id, addr, &bwu, cfg).await
                         {
                             let _ = send_encrypted_offline(
                                 &mut stream,
@@ -1544,7 +1604,7 @@ where
                 if let Some(bwu) = v1.bandwidth_upgrade_negotiation {
                     if bwu.event_type == Some(BwuEventType::UpgradePathAvailable as i32) {
                         if let Some(new_stream) =
-                            handle_upgrade_path_available(&endpoint_id, &bwu, cfg).await
+                            handle_upgrade_path_available(&endpoint_id, addr, &bwu, cfg).await
                         {
                             let _ = send_encrypted_offline(
                                 &mut stream,
@@ -1876,11 +1936,16 @@ where
 
 async fn handle_upgrade_path_available(
     endpoint_id: &str,
+    peer_addr: SocketAddr,
     bwu: &BandwidthUpgradeNegotiationFrame,
     cfg: &SessionConfig,
 ) -> Option<TcpStream> {
     let info = bwu.upgrade_path_info.as_ref()?;
     let cand = extract_upgrade_candidate(info)?;
+    let upgrade_token = bwu
+        .client_introduction
+        .as_ref()
+        .and_then(|c| c.last_endpoint_id.clone());
 
     if cfg.os_wifi_connect {
         if let (Some(ssid), Some(pass)) = (cand.ssid.as_deref(), cand.password.as_deref()) {
@@ -1889,6 +1954,13 @@ async fn handle_upgrade_path_available(
     }
 
     for addr in cand.addrs {
+        if !is_allowed_upgrade_addr(peer_addr.ip(), addr.ip(), cand.medium) {
+            warn!(
+                "Rejected BWU upgrade candidate {addr}: outside peer {} subnet",
+                peer_addr.ip()
+            );
+            continue;
+        }
         if let Ok(Ok(mut new_stream)) =
             tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await
         {
@@ -1901,7 +1973,7 @@ async fn handle_upgrade_path_available(
                         client_introduction: Some(ClientIntroduction {
                             endpoint_id: Some(endpoint_id.to_string()),
                             supports_disabling_encryption: Some(false),
-                            last_endpoint_id: None,
+                            last_endpoint_id: upgrade_token.clone(),
                         }),
                         ..Default::default()
                     }),
