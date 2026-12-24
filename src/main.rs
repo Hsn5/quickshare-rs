@@ -178,6 +178,7 @@ async fn run_cli(cmd: Command) -> Result<()> {
                 device_type: DeviceType::Laptop,
                 prefer_p2p,
                 os_wifi_connect: false,
+                direct_ap: None,
             };
 
             let mut reannounce_tick = tokio::time::interval(Duration::from_secs(3));
@@ -258,6 +259,7 @@ async fn run_cli(cmd: Command) -> Result<()> {
                 device_type: DeviceType::Laptop,
                 prefer_p2p,
                 os_wifi_connect,
+                direct_ap: None,
             };
             let res = run_outbound_session(addr, OutboundPayload::Files(files), &cfg).await?;
             println!(
@@ -278,6 +280,7 @@ async fn run_cli(cmd: Command) -> Result<()> {
                 device_type: DeviceType::Laptop,
                 prefer_p2p,
                 os_wifi_connect: false,
+                direct_ap: None,
             };
             let res = run_outbound_session(addr, OutboundPayload::Text(text), &cfg).await?;
             println!(

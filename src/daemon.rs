@@ -14,7 +14,7 @@ use crate::config::{is_windows_startup_enabled, set_windows_startup, AppConfig};
 use crate::mdns::{
     discover_peers_streaming, gen_endpoint_id, DeviceType, DiscoveredPeer, MdnsAdvertiser,
 };
-use crate::p2p::{classify_ip, list_local_interfaces, LocalInterface, TransportTier};
+use crate::p2p::{classify_ip, list_local_interfaces, DirectApConfig, LocalInterface, TransportTier};
 use crate::qr_drop::QrDropServer;
 use crate::session::{
     run_inbound_session_with_progress, run_outbound_session_with_progress, OutboundPayload,
@@ -407,18 +407,31 @@ fn start_receiver_task(ctx: &DaemonCtx) {
             let mut st = c.state.lock().unwrap();
             st.receiver_addr = Some(display_addr);
             st.is_p2p = _p2p_ap.is_some() || classify_ip(display_addr.ip()) == TransportTier::DirectP2p;
-            st.interfaces = ifaces;
+            st.interfaces = ifaces.clone();
             st.push_log(format!(
                 "Receiver listening on {display_addr} (mDNS _FC9F5ED42C8A._tcp.local.)"
             ));
         }
         c.bump();
 
+        let direct_ap = _p2p_ap.as_ref().map(|ap| {
+            let ap_ip = ifaces
+                .iter()
+                .find(|i| i.tier == TransportTier::DirectP2p)
+                .map(|i| i.ip);
+            DirectApConfig {
+                ssid: ap.ssid.clone(),
+                password: ap.password.clone(),
+                ip: ap_ip,
+            }
+        });
+
         let sess_cfg = SessionConfig {
             device_name: cfg.device_name.clone(),
             device_type: DeviceType::Laptop,
             prefer_p2p: cfg.prefer_p2p,
             os_wifi_connect: false,
+            direct_ap,
         };
 
         let mut reannounce_tick = tokio::time::interval(Duration::from_secs(15));
@@ -857,6 +870,7 @@ fn start_outbound(ctx: &DaemonCtx, target: &str, text_payload: Option<String>) {
             device_type: DeviceType::Laptop,
             prefer_p2p: st.config.prefer_p2p,
             os_wifi_connect: st.config.os_wifi_connect,
+            direct_ap: None,
         };
         (pl, sc)
     };

@@ -15,8 +15,9 @@ use tracing::{debug, info, warn};
 use crate::crypto::{SecureChannel, Ukey2ClientHandshake, Ukey2ServerHandshake};
 use crate::mdns::{encode_endpoint_info_bytes, parse_endpoint_info_bytes, DeviceType};
 use crate::p2p::{
-    build_medium_metadata, build_p2p_socket_upgrade_frame, classify_ip, extract_upgrade_candidate,
-    preferred_local_ip, preferred_mediums, try_join_p2p_wifi, TransportTier,
+    build_medium_metadata, build_p2p_socket_upgrade_frame, build_wifi_direct_upgrade_frame,
+    classify_ip, extract_upgrade_candidate, list_local_interfaces, preferred_local_ip,
+    preferred_mediums, try_join_p2p_wifi, DirectApConfig, TransportTier,
 };
 use crate::proto::offline::{
     BandwidthUpgradeNegotiationFrame, BwuEventType, ClientIntroduction, ClientIntroductionAck,
@@ -45,6 +46,7 @@ pub struct SessionConfig {
     pub device_type: DeviceType,
     pub prefer_p2p: bool,
     pub os_wifi_connect: bool,
+    pub direct_ap: Option<DirectApConfig>,
 }
 
 impl Default for SessionConfig {
@@ -54,6 +56,7 @@ impl Default for SessionConfig {
             device_type: DeviceType::Laptop,
             prefer_p2p: true,
             os_wifi_connect: false,
+            direct_ap: None,
         }
     }
 }
@@ -619,26 +622,63 @@ where
     };
     send_sharing_frame(&mut stream, &mut channel, &paired_enc).await?;
 
-    // 5. Optionally offer Direct P2P upgrade if we have a P2P interface or explicit upgrade bind
+    // 5. Optionally offer Direct P2P upgrade (Wi-Fi Direct SoftAP primary, then explicit bind / P2P iface)
     let mut upgraded_to_p2p = false;
-    let upgrade_target: Option<(TcpListener, IpAddr, u16)> = if cfg.prefer_p2p {
-        if let Some(bind_addr) = p2p_upgrade_bind {
-            if let Ok(listener) = TcpListener::bind(bind_addr).await {
-                let local = listener.local_addr()?;
-                Some((listener, local.ip(), local.port()))
-            } else {
-                None
-            }
-        } else if let Some(p2p_iface) = preferred_local_ip() {
-            let current_local = stream.local_addr().map(|a| a.ip()).ok();
-            if p2p_iface.tier == TransportTier::DirectP2p
-                && current_local != Some(IpAddr::V4(p2p_iface.ip))
-            {
-                if let Ok(listener) =
-                    TcpListener::bind(SocketAddr::new(IpAddr::V4(p2p_iface.ip), 0)).await
+    let upgrade_offer: Option<(TcpListener, BandwidthUpgradeNegotiationFrame, IpAddr, u16)> =
+        if cfg.prefer_p2p {
+            if let Some(ap) = cfg.direct_ap.as_ref() {
+                let ap_v4 = ap
+                    .ip
+                    .or_else(|| {
+                        list_local_interfaces()
+                            .into_iter()
+                            .find(|i| i.tier == TransportTier::DirectP2p)
+                            .map(|i| i.ip)
+                    })
+                    .unwrap_or(std::net::Ipv4Addr::new(192, 168, 137, 1));
+                let listener = match TcpListener::bind(SocketAddr::new(IpAddr::V4(ap_v4), 0)).await
                 {
+                    Ok(l) => Some(l),
+                    Err(_) => TcpListener::bind(SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                        0,
+                    ))
+                    .await
+                    .ok(),
+                };
+                if let Some(listener) = listener {
+                    let port = listener.local_addr()?.port();
+                    let bwu = build_wifi_direct_upgrade_frame(ap, ap_v4, port);
+                    Some((listener, bwu, IpAddr::V4(ap_v4), port))
+                } else {
+                    None
+                }
+            } else if let Some(bind_addr) = p2p_upgrade_bind {
+                if let Ok(listener) = TcpListener::bind(bind_addr).await {
                     let local = listener.local_addr()?;
-                    Some((listener, local.ip(), local.port()))
+                    if let IpAddr::V4(v4) = local.ip() {
+                        let bwu = build_p2p_socket_upgrade_frame(v4, local.port());
+                        Some((listener, bwu, local.ip(), local.port()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if let Some(p2p_iface) = preferred_local_ip() {
+                let current_local = stream.local_addr().map(|a| a.ip()).ok();
+                if p2p_iface.tier == TransportTier::DirectP2p
+                    && current_local != Some(IpAddr::V4(p2p_iface.ip))
+                {
+                    if let Ok(listener) =
+                        TcpListener::bind(SocketAddr::new(IpAddr::V4(p2p_iface.ip), 0)).await
+                    {
+                        let local = listener.local_addr()?;
+                        let bwu = build_p2p_socket_upgrade_frame(p2p_iface.ip, local.port());
+                        Some((listener, bwu, local.ip(), local.port()))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -647,20 +687,17 @@ where
             }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
     let mut pending_upgrade_listener: Option<TcpListener> = None;
     let mut pending_new_stream: Option<TcpStream> = None;
-    if let Some((listener, IpAddr::V4(v4), port)) = upgrade_target {
-        info!("Offering Direct P2P bandwidth upgrade to {v4}:{port}");
+    if let Some((listener, bwu, ip, port)) = upgrade_offer {
+        info!("Offering Direct P2P bandwidth upgrade to {ip}:{port}");
         let bwu_frame = OfflineFrame {
             version: Some(OfflineVersion::V1 as i32),
             v1: Some(OfflineV1Frame {
                 r#type: Some(OfflineFrameType::BandwidthUpgradeNegotiation as i32),
-                bandwidth_upgrade_negotiation: Some(build_p2p_socket_upgrade_frame(v4, port)),
+                bandwidth_upgrade_negotiation: Some(bwu),
                 ..Default::default()
             }),
         };
@@ -1174,7 +1211,7 @@ where
         .map(char::from)
         .collect();
     let endpoint_info = encode_endpoint_info_bytes(cfg.device_type, &cfg.device_name);
-    let advertise_p2p = cfg.prefer_p2p && cfg.os_wifi_connect;
+    let advertise_p2p = cfg.prefer_p2p;
 
     // 1. Send ConnectionRequestFrame
     let conn_req = OfflineFrame {

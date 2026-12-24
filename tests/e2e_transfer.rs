@@ -31,12 +31,14 @@ async fn e2e_file_transfer_with_bwu_p2p_upgrade() {
         device_type: DeviceType::Laptop,
         prefer_p2p: true,
         os_wifi_connect: false,
+        direct_ap: None,
     };
     let send_cfg = SessionConfig {
         device_name: "Sender-Test".into(),
         device_type: DeviceType::Phone,
         prefer_p2p: true,
         os_wifi_connect: false,
+        direct_ap: None,
     };
 
     let p2p_upgrade_bind = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));

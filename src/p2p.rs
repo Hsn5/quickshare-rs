@@ -5,7 +5,7 @@ use tracing::{info, warn};
 
 use crate::proto::offline::{
     BandwidthUpgradeNegotiationFrame, BwuEventType, Medium, MediumMetadata, MediumRole,
-    ServiceAddress, UpgradePathInfo, WifiDirectAuthType, WifiLanSocket,
+    ServiceAddress, UpgradePathInfo, WifiDirectAuthType, WifiDirectCredentials, WifiLanSocket,
 };
 
 /// Transport priority tier. Lower enum variant = higher preference.
@@ -118,6 +118,39 @@ pub fn build_medium_metadata(prefer_p2p: bool) -> MediumMetadata {
         } else {
             vec![]
         },
+        ..Default::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectApConfig {
+    pub ssid: String,
+    pub password: String,
+    pub ip: Option<Ipv4Addr>,
+}
+
+/// Build an `UPGRADE_PATH_AVAILABLE` BWU frame for Wi-Fi Direct SoftAP (`Medium::WifiDirect`).
+pub fn build_wifi_direct_upgrade_frame(
+    ap: &DirectApConfig,
+    gateway_ip: Ipv4Addr,
+    port: u16,
+) -> BandwidthUpgradeNegotiationFrame {
+    BandwidthUpgradeNegotiationFrame {
+        event_type: Some(BwuEventType::UpgradePathAvailable as i32),
+        upgrade_path_info: Some(UpgradePathInfo {
+            medium: Some(Medium::WifiDirect as i32),
+            wifi_direct_credentials: Some(WifiDirectCredentials {
+                ssid: Some(ap.ssid.clone()),
+                password: Some(ap.password.clone()),
+                port: Some(port as i32),
+                frequency: Some(5180),
+                gateway: Some(gateway_ip.to_string()),
+                ..Default::default()
+            }),
+            supports_disabling_encryption: Some(false),
+            supports_client_introduction_ack: Some(true),
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -329,5 +362,34 @@ mod tests {
             cand.addrs[0],
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 49, 1)), 9000)
         );
+    }
+
+    #[test]
+    fn preferred_mediums_only_implemented() {
+        assert_eq!(preferred_mediums(false), vec![Medium::WifiLan as i32]);
+        assert_eq!(
+            preferred_mediums(true),
+            vec![
+                Medium::WifiDirect as i32,
+                Medium::WifiHotspot as i32,
+                Medium::WifiLan as i32,
+            ]
+        );
+    }
+
+    #[test]
+    fn build_wifi_direct_upgrade_frame_sets_wifi_direct_medium() {
+        let ap = DirectApConfig {
+            ssid: "DIRECT-QS-TEST".to_string(),
+            password: "pass1234".to_string(),
+            ip: Some(Ipv4Addr::new(192, 168, 137, 1)),
+        };
+        let frame = build_wifi_direct_upgrade_frame(&ap, Ipv4Addr::new(192, 168, 137, 1), 45555);
+        let info = frame.upgrade_path_info.unwrap();
+        assert_eq!(info.medium, Some(Medium::WifiDirect as i32));
+        let creds = info.wifi_direct_credentials.unwrap();
+        assert_eq!(creds.ssid.as_deref(), Some("DIRECT-QS-TEST"));
+        assert_eq!(creds.gateway.as_deref(), Some("192.168.137.1"));
+        assert_eq!(creds.port, Some(45555));
     }
 }
