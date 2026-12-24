@@ -34,6 +34,8 @@ use crate::proto::sharing::{
 const MAX_FRAME_LEN: usize = 5 * 1024 * 1024;
 const FILE_CHUNK_SIZE: usize = 512 * 1024;
 const PAYLOAD_ACK_INTERVAL: u64 = 8 * 1024 * 1024;
+const DEFAULT_KEEPALIVE_INTERVAL_MS: u64 = 5000;
+const DEFAULT_KEEPALIVE_TIMEOUT_MS: u64 = 30000;
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -231,6 +233,39 @@ fn current_os_type() -> i32 {
     {
         OsType::UnknownOsType as i32
     }
+}
+
+fn make_keepalive_ping() -> OfflineFrame {
+    OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::KeepAlive as i32),
+            keep_alive: Some(KeepAliveFrame {
+                ack: Some(false),
+                timeout_millis: None,
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+fn negotiate_keepalive_durations(
+    interval_ms: Option<i32>,
+    timeout_ms: Option<i32>,
+) -> (Duration, Duration) {
+    let interval = interval_ms
+        .filter(|&v| v > 0)
+        .map(|v| (v as u64).clamp(1000, 60_000))
+        .unwrap_or(DEFAULT_KEEPALIVE_INTERVAL_MS);
+    let timeout = timeout_ms
+        .filter(|&v| v > 0)
+        .map(|v| (v as u64).clamp(5000, 300_000))
+        .unwrap_or(DEFAULT_KEEPALIVE_TIMEOUT_MS)
+        .max(interval.saturating_mul(2));
+    (
+        Duration::from_millis(interval),
+        Duration::from_millis(timeout),
+    )
 }
 
 fn make_keepalive_ack() -> OfflineFrame {
@@ -448,6 +483,10 @@ where
         .v1
         .and_then(|v| v.connection_request)
         .ok_or_else(|| anyhow!("Missing ConnectionRequestFrame"))?;
+    let (ka_interval, ka_timeout) = negotiate_keepalive_durations(
+        conn_req.keep_alive_interval_millis,
+        conn_req.keep_alive_timeout_millis,
+    );
     let (remote_type, remote_name) = conn_req
         .endpoint_info
         .as_deref()
@@ -605,9 +644,14 @@ where
     let mut bytes_received: u64 = 0;
     let mut recv_started: Option<Instant> = None;
     let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
+    let mut keepalive_ticker = tokio::time::interval(ka_interval);
+    keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive_ticker.tick().await;
+    let mut last_peer_activity = tokio::time::Instant::now();
 
     loop {
         // If a P2P upgrade listener is active, race incoming upgrade connection against old stream
+        let ka_deadline = last_peer_activity + ka_timeout;
         let raw_msg = if let Some(listener) = pending_upgrade_listener.as_ref() {
             tokio::select! {
                 res = listener.accept() => {
@@ -641,17 +685,42 @@ where
                     // Hold new_stream until peer sends LastWriteToPriorChannel on old stream
                     pending_new_stream = Some(new_stream);
                     pending_upgrade_listener = None;
+                    last_peer_activity = tokio::time::Instant::now();
                     continue;
                 }
-                msg = read_frame(&mut stream) => msg?
+                _ = keepalive_ticker.tick() => {
+                    let _ = send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ping()).await;
+                    continue;
+                }
+                _ = tokio::time::sleep_until(ka_deadline) => {
+                    bail!("Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
+                }
+                msg = read_frame(&mut stream) => {
+                    last_peer_activity = tokio::time::Instant::now();
+                    msg?
+                }
             }
         } else {
-            match read_frame(&mut stream).await {
-                Ok(m) => m,
-                Err(_) if accepted_transfer && files_map.is_empty() && text_payload_ids.is_empty() => {
-                    break;
+            tokio::select! {
+                _ = keepalive_ticker.tick() => {
+                    let _ = send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ping()).await;
+                    continue;
                 }
-                Err(e) => return Err(e),
+                _ = tokio::time::sleep_until(ka_deadline) => {
+                    bail!("Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
+                }
+                res = read_frame(&mut stream) => {
+                    match res {
+                        Ok(m) => {
+                            last_peer_activity = tokio::time::Instant::now();
+                            m
+                        }
+                        Err(_) if accepted_transfer && files_map.is_empty() && text_payload_ids.is_empty() => {
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         };
 
@@ -824,7 +893,11 @@ where
                                                 let accept = loop {
                                                     tokio::select! {
                                                         accepted = &mut consent_fut => break accepted,
+                                                        _ = keepalive_ticker.tick() => {
+                                                            let _ = send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ping()).await;
+                                                        }
                                                         frame_res = read_frame(&mut stream) => {
+                                                            last_peer_activity = tokio::time::Instant::now();
                                                             let raw_keep = frame_res.context("[stage: inbound waiting for consent]")?;
                                                             let off = channel.decrypt_frame(&raw_keep)?;
                                                             let Some(kv1) = off.v1 else { continue };
@@ -1061,8 +1134,8 @@ where
                 } else {
                     None
                 },
-                keep_alive_interval_millis: Some(5000),
-                keep_alive_timeout_millis: Some(30000),
+                keep_alive_interval_millis: Some(DEFAULT_KEEPALIVE_INTERVAL_MS as i32),
+                keep_alive_timeout_millis: Some(DEFAULT_KEEPALIVE_TIMEOUT_MS as i32),
             }),
             ..Default::default()
         }),
@@ -1335,11 +1408,28 @@ where
     log_fn("Introduction sent — waiting for receiver to Accept...".to_string());
 
     // 7. Wait for receiver's SharingConnectionResponseFrame(Accept)
+    let (ka_interval, ka_timeout) = negotiate_keepalive_durations(None, None);
+    let mut keepalive_ticker = tokio::time::interval(ka_interval);
+    keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive_ticker.tick().await;
+    let mut last_peer_activity = tokio::time::Instant::now();
+
     let mut accepted = false;
     while !accepted || pending_new_stream.is_some() {
-        let raw = read_frame(&mut stream)
-            .await
-            .context("[stage: waiting for receiver Accept]")?;
+        let ka_deadline = last_peer_activity + ka_timeout;
+        let raw = tokio::select! {
+            _ = keepalive_ticker.tick() => {
+                let _ = send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ping()).await;
+                continue;
+            }
+            _ = tokio::time::sleep_until(ka_deadline) => {
+                bail!("[stage: waiting for Accept] Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
+            }
+            res = read_frame(&mut stream) => {
+                last_peer_activity = tokio::time::Instant::now();
+                res.context("[stage: waiting for receiver Accept]")?
+            }
+        };
         let offline = channel
             .decrypt_frame(&raw)
             .context("[stage: decrypt Accept response]")?;
@@ -1424,6 +1514,7 @@ where
     let total_bytes: u64 = file_entries.iter().map(|(_, _, sz)| *sz).sum();
     let send_started = Instant::now();
     let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_ka_sent = Instant::now();
     let peer_label = addr.to_string();
     let mut bytes_sent: u64 = 0;
     let mut pending_acks: HashMap<i64, u64> = HashMap::new();
@@ -1494,6 +1585,10 @@ where
                 .context("[stage: send file chunk]")?;
             offset += n as u64;
             bytes_sent += n as u64;
+            if last_ka_sent.elapsed() >= ka_interval {
+                let _ = send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ping()).await;
+                last_ka_sent = Instant::now();
+            }
             if total_bytes > 0
                 && (last_progress_emit.elapsed() >= Duration::from_millis(100)
                     || bytes_sent >= total_bytes)
@@ -1762,4 +1857,24 @@ fn unique_path(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_durations_respect_peer_values() {
+        assert_eq!(
+            negotiate_keepalive_durations(Some(4000), Some(20_000)),
+            (Duration::from_millis(4000), Duration::from_millis(20_000))
+        );
+        assert_eq!(
+            negotiate_keepalive_durations(None, None),
+            (
+                Duration::from_millis(DEFAULT_KEEPALIVE_INTERVAL_MS),
+                Duration::from_millis(DEFAULT_KEEPALIVE_TIMEOUT_MS),
+            )
+        );
+    }
 }
