@@ -306,7 +306,7 @@ fn start_receiver_task(ctx: &DaemonCtx) {
             &cfg.device_name,
             &adv_ips,
         ) {
-            Ok(a) => Arc::new(a),
+            Ok(a) => Arc::new(std::sync::Mutex::new(a)),
             Err(e) => {
                 {
                     let mut st = c.state.lock().unwrap();
@@ -319,13 +319,25 @@ fn start_receiver_task(ctx: &DaemonCtx) {
             }
         };
 
+        // Best-effort app-based Windows Firewall rule for the ephemeral listener port
+        let c_fw = c.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(msg) = ensure_windows_firewall_rule() {
+                c_fw.log(msg);
+            }
+        });
+
         let _ble = BleFastInit::start_receiver_watcher(
             endpoint_id,
             DeviceType::Laptop as u8,
             &cfg.device_name,
             {
                 let adv = advertiser.clone();
-                move || adv.reannounce()
+                move || {
+                    if let Ok(a) = adv.lock() {
+                        a.reannounce();
+                    }
+                }
             },
         )
         .ok();
@@ -434,13 +446,36 @@ fn start_receiver_task(ctx: &DaemonCtx) {
             direct_ap,
         };
 
-        let mut reannounce_tick = tokio::time::interval(Duration::from_secs(15));
+        let mut last_iface_ips: Vec<Ipv4Addr> = ifaces.iter().map(|i| i.ip).collect();
+        last_iface_ips.sort();
+
+        let mut reannounce_tick = tokio::time::interval(Duration::from_secs(10));
         reannounce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
                 _ = reannounce_tick.tick() => {
-                    advertiser.reannounce();
+                    let cur_ifaces = list_local_interfaces();
+                    let mut cur_ips: Vec<Ipv4Addr> = cur_ifaces.iter().map(|i| i.ip).collect();
+                    cur_ips.sort();
+                    if cur_ips != last_iface_ips {
+                        let new_adv: Vec<IpAddr> = cur_ifaces.iter().map(|i| IpAddr::V4(i.ip)).collect();
+                        if let Ok(mut adv) = advertiser.lock() {
+                            if let Err(e) = adv.update_ips(&new_adv) {
+                                c.log(format!("mDNS interface update failed: {e}"));
+                            } else {
+                                c.log(format!("Interfaces changed; re-announced mDNS on {} IP(s)", new_adv.len()));
+                            }
+                        }
+                        {
+                            let mut st = c.state.lock().unwrap();
+                            st.interfaces = cur_ifaces;
+                        }
+                        c.bump();
+                        last_iface_ips = cur_ips;
+                    } else if let Ok(adv) = advertiser.lock() {
+                        adv.reannounce();
+                    }
                 }
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
@@ -552,7 +587,9 @@ fn start_receiver_task(ctx: &DaemonCtx) {
             }
         }
 
-        advertiser.stop();
+        if let Ok(adv) = advertiser.lock() {
+            adv.stop();
+        }
         {
             let mut st = c.state.lock().unwrap();
             st.running = false;
@@ -1205,4 +1242,68 @@ fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_windows_firewall_rule() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const RULE_NAME: &str = "QuickShare-RS";
+
+    let exe = std::env::current_exe().ok()?;
+    let exe_str = exe.to_string_lossy().to_string();
+
+    let show = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", &format!("name={RULE_NAME}"), "verbose"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    if let Ok(out) = show {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            if text.contains(&exe_str.to_ascii_lowercase()) {
+                return None;
+            }
+            let _ = std::process::Command::new("netsh")
+                .args(["advfirewall", "firewall", "delete", "rule", &format!("name={RULE_NAME}")])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+
+    let add = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={RULE_NAME}"),
+            "dir=in",
+            "action=allow",
+            &format!("program={exe_str}"),
+            "enable=yes",
+            "profile=private,domain",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    match add {
+        Ok(out) if out.status.success() => {
+            Some(format!("Added Windows Firewall inbound rule for {exe_str}"))
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if err.is_empty() { stdout } else { err };
+            Some(format!(
+                "Windows Firewall rule not added (run as Administrator if blocked): {detail}"
+            ))
+        }
+        Err(e) => Some(format!("Windows Firewall check failed: {e}")),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn ensure_windows_firewall_rule() -> Option<String> {
+    None
 }

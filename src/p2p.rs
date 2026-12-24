@@ -58,13 +58,47 @@ pub fn classify_ip(ip: IpAddr) -> TransportTier {
     TransportTier::WifiLan
 }
 
-/// Enumerate all active, non-loopback, non-APIPA IPv4 interfaces sorted with Direct P2P first.
+/// Returns true if the adapter name belongs to a virtual/tunnel interface that should not be advertised.
+pub fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "vmware",
+        "vmnet",
+        "virtualbox",
+        "vbox",
+        "docker",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "nordlynx",
+        "tap-",
+        "tun",
+        "bluetooth",
+        "teredo",
+        "isatap",
+        "loopback",
+        "npcap",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
+/// Enumerate physical, non-loopback, non-APIPA IPv4 interfaces sorted with Direct P2P first.
 pub fn list_local_interfaces() -> Vec<LocalInterface> {
     let mut out: Vec<LocalInterface> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|iface| match iface.addr {
-            IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() => {
+            IfAddr::V4(v4)
+                if !v4.ip.is_loopback()
+                    && !v4.ip.is_link_local()
+                    && !v4.ip.is_multicast()
+                    && !v4.ip.is_unspecified()
+                    && !is_virtual_adapter_name(&iface.name) =>
+            {
                 Some(LocalInterface {
                     tier: classify_iface(&iface.name, v4.ip),
                     name: iface.name,
@@ -81,6 +115,20 @@ pub fn list_local_interfaces() -> Vec<LocalInterface> {
 /// Pick the highest-priority local IPv4 interface (Direct P2P preferred over LAN).
 pub fn preferred_local_ip() -> Option<LocalInterface> {
     list_local_interfaces().into_iter().next()
+}
+
+/// Pick the best local interface for a given peer IP, preferring the same `/24` subnet.
+pub fn preferred_local_ip_for_peer(peer_ip: Option<IpAddr>) -> Option<LocalInterface> {
+    let ifaces = list_local_interfaces();
+    if let Some(IpAddr::V4(pv4)) = peer_ip {
+        if let Some(same) = ifaces
+            .iter()
+            .find(|i| i.ip.octets()[..3] == pv4.octets()[..3])
+        {
+            return Some(same.clone());
+        }
+    }
+    ifaces.into_iter().next()
 }
 
 /// Preferred mediums advertised in `ConnectionRequestFrame`, ordered by P2P priority.
@@ -445,5 +493,16 @@ mod tests {
             "127.0.0.1".parse().unwrap(),
             Medium::WifiLan as i32
         ));
+    }
+
+    #[test]
+    fn virtual_adapters_filtered_out() {
+        assert!(is_virtual_adapter_name("vEthernet (WSL (Hyper-V firewall))"));
+        assert!(is_virtual_adapter_name("VMware Network Adapter VMnet8"));
+        assert!(is_virtual_adapter_name("VirtualBox Host-Only Ethernet Adapter"));
+        assert!(is_virtual_adapter_name("Tailscale"));
+        assert!(!is_virtual_adapter_name("Wi-Fi"));
+        assert!(!is_virtual_adapter_name("Ethernet"));
+        assert!(!is_virtual_adapter_name("Local Area Connection* 10"));
     }
 }

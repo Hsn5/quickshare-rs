@@ -122,6 +122,10 @@ pub struct MdnsAdvertiser {
     daemon: ServiceDaemon,
     service_info: ServiceInfo,
     fullname: String,
+    instance: String,
+    host: String,
+    port: u16,
+    n_record: String,
 }
 
 impl MdnsAdvertiser {
@@ -148,6 +152,10 @@ impl MdnsAdvertiser {
             daemon,
             service_info: info,
             fullname,
+            instance,
+            host,
+            port,
+            n_record,
         })
     }
 
@@ -156,6 +164,29 @@ impl MdnsAdvertiser {
         if self.daemon.register_resend(&self.fullname).is_err() {
             let _ = self.daemon.register(self.service_info.clone());
         }
+    }
+
+    /// Update advertised IP addresses when local network interfaces change.
+    pub fn update_ips(&mut self, ips: &[IpAddr]) -> Result<()> {
+        if let Ok(rx) = self.daemon.unregister(&self.fullname) {
+            let _ = rx.recv_timeout(Duration::from_millis(300));
+        }
+        let props = [("n", self.n_record.as_str())];
+        let mut info = ServiceInfo::new(
+            SERVICE_TYPE,
+            &self.instance,
+            &self.host,
+            ips,
+            self.port,
+            &props[..],
+        )?;
+        if ips.is_empty() {
+            info = info.enable_addr_auto(AddrType::V4);
+        }
+        self.fullname = info.get_fullname().to_string();
+        self.service_info = info.clone();
+        self.daemon.register(info)?;
+        Ok(())
     }
 
     pub fn stop(&self) {
