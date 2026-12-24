@@ -862,8 +862,27 @@ fn start_outbound(ctx: &DaemonCtx, target: &str, text_payload: Option<String>) {
     };
     ctx.bump();
 
+    struct SendingGuard {
+        ctx: DaemonCtx,
+    }
+    impl Drop for SendingGuard {
+        fn drop(&mut self) {
+            let mut st = self
+                .ctx
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.sending = false;
+            st.send_stage = None;
+            st.active_transfer = None;
+            drop(st);
+            self.ctx.bump();
+        }
+    }
+
     let c = ctx.clone();
     tokio::spawn(async move {
+        let _sending_guard = SendingGuard { ctx: c.clone() };
         let c_log = c.clone();
         let c_prog = c.clone();
         let res = run_outbound_session_with_progress(
@@ -889,9 +908,6 @@ fn start_outbound(ctx: &DaemonCtx, target: &str, text_payload: Option<String>) {
         .await;
         {
             let mut st = c.state.lock().unwrap();
-            st.sending = false;
-            st.send_stage = None;
-            st.active_transfer = None;
             match res {
                 Ok(sent) => st.push_log(format!(
                     "Sent {} to {} [PIN {}] (p2p={})",
@@ -903,7 +919,6 @@ fn start_outbound(ctx: &DaemonCtx, target: &str, text_payload: Option<String>) {
                 Err(e) => st.push_log(format!("Send failed: {e:#}")),
             }
         }
-        c.bump();
     });
 }
 

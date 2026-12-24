@@ -36,6 +36,8 @@ const FILE_CHUNK_SIZE: usize = 512 * 1024;
 const PAYLOAD_ACK_INTERVAL: u64 = 8 * 1024 * 1024;
 const DEFAULT_KEEPALIVE_INTERVAL_MS: u64 = 5000;
 const DEFAULT_KEEPALIVE_TIMEOUT_MS: u64 = 30000;
+pub const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(45);
+pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(1800);
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -137,6 +139,13 @@ pub async fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await?;
     Ok(buf)
+}
+
+/// Read a frame with an idle read timeout.
+pub async fn read_frame_timed(stream: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>> {
+    tokio::time::timeout(timeout, read_frame(stream))
+        .await
+        .map_err(|_| anyhow!("Frame read timed out after {}s", timeout.as_secs()))?
 }
 
 /// Write a 4-byte big-endian length-prefixed frame.
@@ -455,6 +464,32 @@ where
 
 /// Async-consent inbound session with throttled live `TransferProgress` callbacks.
 pub async fn run_inbound_session_with_progress<F, Fut, P>(
+    stream: TcpStream,
+    out_dir: &Path,
+    cfg: &SessionConfig,
+    p2p_upgrade_bind: Option<SocketAddr>,
+    consent_fn: F,
+    progress_fn: P,
+) -> Result<ReceivedTransfer>
+where
+    F: FnMut(String, String, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+    P: FnMut(TransferProgress),
+{
+    tokio::time::timeout(
+        DEFAULT_SESSION_TIMEOUT,
+        run_inbound_session_inner(stream, out_dir, cfg, p2p_upgrade_bind, consent_fn, progress_fn),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "Inbound session exceeded overall {}s deadline",
+            DEFAULT_SESSION_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+async fn run_inbound_session_inner<F, Fut, P>(
     mut stream: TcpStream,
     out_dir: &Path,
     cfg: &SessionConfig,
@@ -475,7 +510,7 @@ where
         .collect();
 
     // 1. Read ConnectionRequestFrame
-    let req_bytes = read_frame(&mut stream)
+    let req_bytes = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT)
         .await
         .context("[stage: inbound ConnectionRequest]")?;
     let req_frame = OfflineFrame::decode(req_bytes.as_slice()).context("decode ConnectionRequest")?;
@@ -506,7 +541,7 @@ where
     );
 
     // 2. UKEY2 handshake (Server side)
-    let client_init_bytes = read_frame(&mut stream)
+    let client_init_bytes = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT)
         .await
         .context("[stage: inbound UKEY2 ClientInit]")?;
     let (server_hs, server_init_bytes) = match Ukey2ServerHandshake::accept_client_init(&client_init_bytes)
@@ -521,7 +556,7 @@ where
         .await
         .context("[stage: inbound UKEY2 ServerInit]")?;
 
-    let client_finish_bytes = read_frame(&mut stream)
+    let client_finish_bytes = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT)
         .await
         .context("[stage: inbound UKEY2 ClientFinish]")?;
     let mut channel = server_hs
@@ -531,7 +566,7 @@ where
     info!("UKEY2 established with '{remote_name}' | PIN: {pin_code}");
 
     // 3. Read client's ConnectionResponse(ACCEPT) and send ours
-    let peer_resp_bytes = read_frame(&mut stream)
+    let peer_resp_bytes = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT)
         .await
         .context("[stage: inbound ConnectionResponse]")?;
     let peer_resp = OfflineFrame::decode(peer_resp_bytes.as_slice())?;
@@ -658,7 +693,7 @@ where
                     let (mut new_stream, peer_addr) = res?;
                     info!("Accepted P2P upgrade socket from {peer_addr}");
                     // Expect ClientIntroduction on new socket
-                    let intro_raw = read_frame(&mut new_stream).await?;
+                    let intro_raw = read_frame_timed(&mut new_stream, IDLE_READ_TIMEOUT).await?;
                     let intro_frame = OfflineFrame::decode(intro_raw.as_slice())?;
                     let is_intro = intro_frame
                         .v1
@@ -695,7 +730,7 @@ where
                 _ = tokio::time::sleep_until(ka_deadline) => {
                     bail!("Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
                 }
-                msg = read_frame(&mut stream) => {
+                msg = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
                     last_peer_activity = tokio::time::Instant::now();
                     msg?
                 }
@@ -709,7 +744,7 @@ where
                 _ = tokio::time::sleep_until(ka_deadline) => {
                     bail!("Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
                 }
-                res = read_frame(&mut stream) => {
+                res = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
                     match res {
                         Ok(m) => {
                             last_peer_activity = tokio::time::Instant::now();
@@ -896,7 +931,7 @@ where
                                                         _ = keepalive_ticker.tick() => {
                                                             let _ = send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ping()).await;
                                                         }
-                                                        frame_res = read_frame(&mut stream) => {
+                                                        frame_res = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
                                                             last_peer_activity = tokio::time::Instant::now();
                                                             let raw_keep = frame_res.context("[stage: inbound waiting for consent]")?;
                                                             let off = channel.decrypt_frame(&raw_keep)?;
@@ -1098,6 +1133,30 @@ pub async fn run_outbound_session_with_progress<F, P>(
     addr: SocketAddr,
     payload: OutboundPayload,
     cfg: &SessionConfig,
+    log_fn: F,
+    progress_fn: P,
+) -> Result<SentTransfer>
+where
+    F: FnMut(String),
+    P: FnMut(TransferProgress),
+{
+    tokio::time::timeout(
+        DEFAULT_SESSION_TIMEOUT,
+        run_outbound_session_inner(addr, payload, cfg, log_fn, progress_fn),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "Outbound session exceeded overall {}s deadline",
+            DEFAULT_SESSION_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+async fn run_outbound_session_inner<F, P>(
+    addr: SocketAddr,
+    payload: OutboundPayload,
+    cfg: &SessionConfig,
     mut log_fn: F,
     mut progress_fn: P,
 ) -> Result<SentTransfer>
@@ -1150,7 +1209,7 @@ where
         .await
         .context("[stage: send UKEY2 ClientInit]")?;
 
-    let server_init = read_frame(&mut stream)
+    let server_init = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT)
         .await
         .context("[stage: read UKEY2 ServerInit]")?;
     let (client_finish, mut channel) = client_hs
@@ -1183,7 +1242,7 @@ where
         .await
         .context("[stage: send ConnectionResponse]")?;
 
-    let peer_resp_bytes = read_frame(&mut stream)
+    let peer_resp_bytes = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT)
         .await
         .context("[stage: read peer ConnectionResponse]")?;
     let peer_resp = OfflineFrame::decode(peer_resp_bytes.as_slice())
@@ -1425,7 +1484,7 @@ where
             _ = tokio::time::sleep_until(ka_deadline) => {
                 bail!("[stage: waiting for Accept] Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
             }
-            res = read_frame(&mut stream) => {
+            res = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
                 last_peer_activity = tokio::time::Instant::now();
                 res.context("[stage: waiting for receiver Accept]")?
             }
@@ -1819,8 +1878,8 @@ async fn handle_upgrade_path_available(
                 continue;
             }
             if info.supports_client_introduction_ack.unwrap_or(false) {
-                let Ok(Ok(ack_raw)) =
-                    tokio::time::timeout(Duration::from_secs(3), read_frame(&mut new_stream)).await
+                let Ok(ack_raw) =
+                    read_frame_timed(&mut new_stream, Duration::from_secs(3)).await
                 else {
                     continue;
                 };
@@ -1876,5 +1935,18 @@ mod tests {
                 Duration::from_millis(DEFAULT_KEEPALIVE_TIMEOUT_MS),
             )
         );
+    }
+
+    #[tokio::test]
+    async fn read_frame_timed_errors_on_idle_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let err = read_frame_timed(&mut client, Duration::from_millis(50)).await;
+        assert!(err.is_err());
     }
 }
