@@ -16,7 +16,7 @@ hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
 if-addrs = "0.13"
-mdns-sd = { git = "https://github.com/Martichou/mdns-sd", branch = "unsolicited" }
+mdns-sd = { git = "https://github.com/Martichou/mdns-sd", rev = "c3d6ec2e173ac2cf8306943f70026c37c2ab1dd7" }
 mime_guess = "2"
 num-bigint = "0.4"
 p256 = { version = "0.13", features = ["ecdh"] }

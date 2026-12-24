@@ -4,6 +4,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result};
+    use rand::RngCore;
     use tracing::{debug, info, warn};
     use windows::Devices::Bluetooth::Advertisement::{
         BluetoothLEAdvertisementDataSection, BluetoothLEAdvertisementPublisher,
@@ -14,27 +15,47 @@ mod imp {
     use windows::Storage::Streams::{DataReader, DataWriter};
 
     const QS_SVC_HASH: [u8; 3] = [0xFC, 0x9F, 0x5E];
-    const QS_EINFO_IDENTITY: [u8; 16] = [
-        0x4A, 0x22, 0x71, 0x16, 0x9C, 0x15, 0x99, 0xA2, 0x44, 0xAF, 0x44, 0xB0, 0x17, 0x9C, 0x0F,
-        0x23,
-    ];
     const QS_CONN_MAC_EXTRA: [u8; 8] = [0xFC, 0x41, 0x16, 0xB6, 0x17, 0x20, 0x00, 0x00];
-    const QS_MEDIUMS_TRAILING: [u8; 69] = [
+    // Capability prefix + implemented mediums only (WifiLan=0x05, Mdns=0x01; omits Ble/WifiAware/Nfc)
+    const QS_MEDIUMS_TRAILING: [u8; 51] = [
         0x62, 0xF1, 0x03, 0x00, 0x82, 0x3F, 0xA0, 0x17, 0xFD, 0xF1, 0x70, 0x59, 0x6E, 0x1E, 0xD3,
         0x4D, 0xE0, 0x92, 0x56, 0x4D, 0x66, 0xD4, 0x29, 0x0F, 0x0F, 0x8F, 0x15, 0x05, 0x34, 0x7B,
         0x13, 0x23, 0x01, 0xEA, 0x7F, 0x92, 0xA8, 0xD8, 0xD4, 0x61, 0x84, 0x15, 0x05, 0x3F, 0x00,
-        0x00, 0x84, 0x15, 0x06, 0x2D, 0x00, 0x00, 0x84, 0x15, 0x04, 0x7F, 0x1F, 0x00, 0x84, 0x15,
-        0x07, 0x2D, 0x1F, 0x00, 0x83, 0x15, 0x01, 0x15, 0x7C,
+        0x00, 0x83, 0x15, 0x01, 0x15, 0x7C,
     ];
+
+    fn load_or_create_ble_identity() -> [u8; 16] {
+        if let Some(dir) = dirs::config_dir() {
+            let path = dir.join("quickshare-rs").join("ble_identity.bin");
+            if let Ok(bytes) = std::fs::read(&path) {
+                if bytes.len() == 16 {
+                    let mut id = [0u8; 16];
+                    id.copy_from_slice(&bytes);
+                    return id;
+                }
+            }
+            let mut id = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut id);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, &id);
+            return id;
+        }
+        let mut id = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut id);
+        id
+    }
 
     fn build_fef3_service_data(
         endpoint_id: [u8; 4],
         device_type: u8,
         device_name: &str,
     ) -> Vec<u8> {
+        let identity = load_or_create_ble_identity();
         let mut einfo = Vec::new();
         einfo.push((1 << 5) | ((device_type & 0x7) << 1));
-        einfo.extend_from_slice(&QS_EINFO_IDENTITY);
+        einfo.extend_from_slice(&identity);
         let name = device_name.as_bytes();
         let name_len = name.len().min(255);
         einfo.push(name_len as u8);

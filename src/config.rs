@@ -142,7 +142,7 @@ pub fn set_windows_startup(enabled: bool) -> Result<()> {
         let ui_exe = exe.parent().map(|p| p.join("QuickShareUI.exe"));
         let (target_exe, target_args) = match ui_exe {
             Some(ref p) if p.exists() => (p.as_path(), "--background"),
-            _ => (exe.as_path(), "gui --background"),
+            _ => (exe.as_path(), "daemon"),
         };
         let workdir = exe
             .parent()

@@ -337,22 +337,61 @@ fn bytes_to_ip(bytes: &[u8]) -> Option<IpAddr> {
     }
 }
 
+/// Validate Wi-Fi SSID (1..=32 bytes, no control chars) and WPA2 passphrase (8..=63 chars, no control chars).
+pub fn validate_wifi_credentials(ssid: &str, password: &str) -> Result<(), &'static str> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err("SSID must be 1..=32 bytes");
+    }
+    if ssid.chars().any(|c| c.is_control()) {
+        return Err("SSID contains invalid control characters");
+    }
+    if password.len() < 8 || password.len() > 63 {
+        return Err("Password must be 8..=63 characters");
+    }
+    if password.chars().any(|c| c.is_control()) {
+        return Err("Password contains invalid control characters");
+    }
+    Ok(())
+}
+
+/// Escape XML special characters (`&`, `<`, `>`, `"`, `'`) before interpolating into a WLAN profile.
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Best-effort OS Wi-Fi SoftAP/Direct join helper (Windows `netsh wlan` / Linux `nmcli`).
 /// Only invoked if `--os-wifi-connect` is explicitly enabled and SSID/password are provided.
 pub async fn try_join_p2p_wifi(ssid: &str, password: &str) -> bool {
+    if let Err(reason) = validate_wifi_credentials(ssid, password) {
+        warn!("Refusing P2P Wi-Fi association due to invalid credentials: {reason}");
+        return false;
+    }
     info!("Attempting OS Wi-Fi P2P association to SSID '{ssid}'");
     #[cfg(target_os = "windows")]
     {
+        let esc_ssid = xml_escape(ssid);
+        let esc_pass = xml_escape(password);
         let profile_xml = format!(
             r#"<?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-  <name>{ssid}</name>
-  <SSIDConfig><SSID><name>{ssid}</name></SSID></SSIDConfig>
+  <name>{esc_ssid}</name>
+  <SSIDConfig><SSID><name>{esc_ssid}</name></SSID></SSIDConfig>
   <connectionType>ESS</connectionType>
   <connectionMode>manual</connectionMode>
   <MSM><security>
     <authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>
-    <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{password}</keyMaterial></sharedKey>
+    <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{esc_pass}</keyMaterial></sharedKey>
   </security></MSM>
 </WLANProfile>"#
         );
@@ -373,7 +412,12 @@ pub async fn try_join_p2p_wifi(ssid: &str, password: &str) -> bool {
             .args(["wlan", "connect", &format!("name={ssid}")])
             .output()
             .await;
-        return conn.map(|o| o.status.success()).unwrap_or(false);
+        let connected = conn.map(|o| o.status.success()).unwrap_or(false);
+        let _ = tokio::process::Command::new("netsh")
+            .args(["wlan", "delete", "profile", &format!("name={ssid}")])
+            .output()
+            .await;
+        return connected;
     }
     #[cfg(target_os = "linux")]
     {
@@ -504,5 +548,14 @@ mod tests {
         assert!(!is_virtual_adapter_name("Wi-Fi"));
         assert!(!is_virtual_adapter_name("Ethernet"));
         assert!(!is_virtual_adapter_name("Local Area Connection* 10"));
+    }
+
+    #[test]
+    fn wifi_credentials_validation_and_xml_escape() {
+        assert!(validate_wifi_credentials("DIRECT-QS-12", "pass1234").is_ok());
+        assert!(validate_wifi_credentials("", "pass1234").is_err());
+        assert!(validate_wifi_credentials("DIRECT-QS", "short").is_err());
+        assert!(validate_wifi_credentials("bad\nssid", "pass1234").is_err());
+        assert_eq!(xml_escape("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&apos;");
     }
 }
