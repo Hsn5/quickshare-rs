@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use crate::crypto::{SecureChannel, Ukey2ClientHandshake, Ukey2ServerHandshake};
 use crate::mdns::{encode_endpoint_info_bytes, parse_endpoint_info_bytes, DeviceType};
 use crate::p2p::{
-    build_medium_metadata, build_p2p_socket_upgrade_frame, build_wifi_direct_upgrade_frame,
+    build_medium_metadata, build_p2p_socket_upgrade_frame, choose_direct_upgrade_frame,
     classify_ip, extract_upgrade_candidate, is_allowed_upgrade_addr, list_local_interfaces,
     preferred_local_ip, preferred_mediums, try_join_p2p_wifi, DirectApConfig, TransportTier,
 };
@@ -556,6 +556,7 @@ where
         .and_then(|v| v.connection_request)
         .ok_or_else(|| anyhow!("Missing ConnectionRequestFrame"))?;
     let peer_endpoint_id = conn_req.endpoint_id.clone();
+    let peer_mediums = conn_req.mediums.clone();
     let (ka_interval, ka_timeout) = negotiate_keepalive_durations(
         conn_req.keep_alive_interval_millis,
         conn_req.keep_alive_timeout_millis,
@@ -678,20 +679,19 @@ where
                             .map(|i| i.ip)
                     })
                     .unwrap_or(std::net::Ipv4Addr::new(192, 168, 137, 1));
-                let listener = match TcpListener::bind(SocketAddr::new(IpAddr::V4(ap_v4), 0)).await
-                {
-                    Ok(l) => Some(l),
-                    Err(_) => TcpListener::bind(SocketAddr::new(
-                        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                        0,
-                    ))
-                    .await
-                    .ok(),
-                };
+                let listener = TcpListener::bind(SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    0,
+                ))
+                .await
+                .ok();
                 if let Some(listener) = listener {
                     let port = listener.local_addr()?.port();
-                    let bwu = build_wifi_direct_upgrade_frame(ap, ap_v4, port);
-                    Some((listener, bwu, IpAddr::V4(ap_v4), port))
+                    if let Some(bwu) = choose_direct_upgrade_frame(&peer_mediums, ap, ap_v4, port) {
+                        Some((listener, bwu, IpAddr::V4(ap_v4), port))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -737,11 +737,13 @@ where
         let mut token_bytes = [0u8; 8];
         rand::thread_rng().fill_bytes(&mut token_bytes);
         let upgrade_token = hex::encode(token_bytes);
-        bwu.client_introduction = Some(ClientIntroduction {
-            endpoint_id: None,
-            supports_disabling_encryption: None,
-            last_endpoint_id: Some(upgrade_token.clone()),
-        });
+        if !peer_is_android {
+            bwu.client_introduction = Some(ClientIntroduction {
+                endpoint_id: None,
+                supports_disabling_encryption: None,
+                last_endpoint_id: Some(upgrade_token.clone()),
+            });
+        }
         info!("Offering Direct P2P bandwidth upgrade to {ip}:{port}");
         let bwu_frame = OfflineFrame {
             version: Some(OfflineVersion::V1 as i32),
@@ -755,7 +757,7 @@ where
         pending_upgrade_listener = Some((
             listener,
             upgrade_token,
-            tokio::time::Instant::now() + Duration::from_secs(15),
+            tokio::time::Instant::now() + Duration::from_secs(45),
         ));
     }
 
@@ -950,6 +952,18 @@ where
                             let _ = send_encrypted_offline(&mut stream, &mut channel, &fail_frame)
                                 .await;
                         }
+                    } else if bwu.event_type == Some(BwuEventType::UpgradeFailure as i32) {
+                        let failed_med = bwu
+                            .upgrade_path_info
+                            .as_ref()
+                            .and_then(|u| u.medium)
+                            .unwrap_or(0);
+                        warn!(
+                            "Peer reported BWU UpgradeFailure for medium={failed_med}; staying on prior channel"
+                        );
+                        pending_upgrade_listener = None;
+                    } else if bwu.event_type == Some(BwuEventType::UpgradePathRequest as i32) {
+                        info!("Peer sent BWU UpgradePathRequest");
                     }
                 }
             }

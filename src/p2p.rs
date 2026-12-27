@@ -5,7 +5,8 @@ use tracing::{info, warn};
 
 use crate::proto::offline::{
     BandwidthUpgradeNegotiationFrame, BwuEventType, Medium, MediumMetadata, MediumRole,
-    ServiceAddress, UpgradePathInfo, WifiDirectAuthType, WifiDirectCredentials, WifiLanSocket,
+    ServiceAddress, UpgradePathInfo, WifiDirectAuthType, WifiDirectCredentials,
+    WifiHotspotCredentials, WifiLanSocket,
 };
 
 /// Transport priority tier. Lower enum variant = higher preference.
@@ -191,7 +192,7 @@ pub fn build_wifi_direct_upgrade_frame(
                 ssid: Some(ap.ssid.clone()),
                 password: Some(ap.password.clone()),
                 port: Some(port as i32),
-                frequency: Some(5180),
+                frequency: Some(0),
                 gateway: Some(gateway_ip.to_string()),
                 ..Default::default()
             }),
@@ -200,6 +201,51 @@ pub fn build_wifi_direct_upgrade_frame(
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+/// Build an `UPGRADE_PATH_AVAILABLE` BWU frame for Windows Legacy SoftAP (`Medium::WifiHotspot`).
+pub fn build_wifi_hotspot_upgrade_frame(
+    ap: &DirectApConfig,
+    gateway_ip: Ipv4Addr,
+    port: u16,
+) -> BandwidthUpgradeNegotiationFrame {
+    BandwidthUpgradeNegotiationFrame {
+        event_type: Some(BwuEventType::UpgradePathAvailable as i32),
+        upgrade_path_info: Some(UpgradePathInfo {
+            medium: Some(Medium::WifiHotspot as i32),
+            wifi_hotspot_credentials: Some(WifiHotspotCredentials {
+                ssid: Some(ap.ssid.clone()),
+                password: Some(ap.password.clone()),
+                port: Some(port as i32),
+                gateway: Some(gateway_ip.to_string()),
+                frequency: Some(0),
+                address_candidates: vec![ServiceAddress {
+                    ip_address: Some(gateway_ip.octets().to_vec()),
+                    port: Some(port as i32),
+                }],
+            }),
+            supports_disabling_encryption: Some(false),
+            supports_client_introduction_ack: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Choose the best native BWU upgrade frame for an active SoftAP based on the peer's advertised mediums.
+pub fn choose_direct_upgrade_frame(
+    peer_mediums: &[i32],
+    ap: &DirectApConfig,
+    gateway_ip: Ipv4Addr,
+    port: u16,
+) -> Option<BandwidthUpgradeNegotiationFrame> {
+    if peer_mediums.is_empty() || peer_mediums.contains(&(Medium::WifiHotspot as i32)) {
+        Some(build_wifi_hotspot_upgrade_frame(ap, gateway_ip, port))
+    } else if peer_mediums.contains(&(Medium::WifiDirect as i32)) {
+        Some(build_wifi_direct_upgrade_frame(ap, gateway_ip, port))
+    } else {
+        None
     }
 }
 
@@ -557,5 +603,52 @@ mod tests {
         assert!(validate_wifi_credentials("DIRECT-QS", "short").is_err());
         assert!(validate_wifi_credentials("bad\nssid", "pass1234").is_err());
         assert_eq!(xml_escape("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&apos;");
+    }
+
+    #[test]
+    fn build_wifi_hotspot_upgrade_frame_and_medium_choice() {
+        let ap = DirectApConfig {
+            ssid: "DIRECT-QS-AP".to_string(),
+            password: "secretpassword".to_string(),
+            ip: Some(Ipv4Addr::new(192, 168, 137, 1)),
+        };
+        let gw = Ipv4Addr::new(192, 168, 137, 1);
+        let frame = build_wifi_hotspot_upgrade_frame(&ap, gw, 54321);
+        let info = frame.upgrade_path_info.unwrap();
+        assert_eq!(info.medium, Some(Medium::WifiHotspot as i32));
+        let hs = info.wifi_hotspot_credentials.unwrap();
+        assert_eq!(hs.ssid.as_deref(), Some("DIRECT-QS-AP"));
+        assert_eq!(hs.password.as_deref(), Some("secretpassword"));
+        assert_eq!(hs.gateway.as_deref(), Some("192.168.137.1"));
+        assert_eq!(hs.port, Some(54321));
+        assert_eq!(hs.frequency, Some(0));
+        assert_eq!(hs.address_candidates.len(), 1);
+
+        // Prefers WifiHotspot when both are advertised or when empty
+        let empty_choice = choose_direct_upgrade_frame(&[], &ap, gw, 54321).unwrap();
+        assert_eq!(
+            empty_choice.upgrade_path_info.unwrap().medium,
+            Some(Medium::WifiHotspot as i32)
+        );
+        let both_choice = choose_direct_upgrade_frame(
+            &[Medium::WifiDirect as i32, Medium::WifiHotspot as i32],
+            &ap,
+            gw,
+            54321,
+        )
+        .unwrap();
+        assert_eq!(
+            both_choice.upgrade_path_info.unwrap().medium,
+            Some(Medium::WifiHotspot as i32)
+        );
+        // Falls back to WifiDirect when only WifiDirect is advertised
+        let wd_choice =
+            choose_direct_upgrade_frame(&[Medium::WifiDirect as i32], &ap, gw, 54321).unwrap();
+        assert_eq!(
+            wd_choice.upgrade_path_info.unwrap().medium,
+            Some(Medium::WifiDirect as i32)
+        );
+        // Returns None when peer only supports WifiLan
+        assert!(choose_direct_upgrade_frame(&[Medium::WifiLan as i32], &ap, gw, 54321).is_none());
     }
 }

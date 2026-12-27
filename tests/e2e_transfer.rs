@@ -855,3 +855,103 @@ async fn e2e_partial_transfer_cleans_part_and_reports_landed_files() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn e2e_wifi_hotspot_bwu_offer_for_android_peer() {
+    use prost::Message;
+    use quickshare_rs::crypto::Ukey2ClientHandshake;
+    use quickshare_rs::p2p::DirectApConfig;
+    use quickshare_rs::proto::offline::*;
+    use quickshare_rs::session::{read_frame, write_frame};
+
+    let tmp_dir = std::env::temp_dir().join("quickshare_rs_e2e_hotspot_bwu");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let recv_cfg = SessionConfig {
+        device_name: "Receiver-SoftAP".into(),
+        device_type: DeviceType::Laptop,
+        prefer_p2p: true,
+        os_wifi_connect: false,
+        direct_ap: Some(DirectApConfig {
+            ssid: "DIRECT-QS-99".into(),
+            password: "testpassword1".into(),
+            ip: Some(Ipv4Addr::new(192, 168, 137, 1)),
+        }),
+    };
+    let out_dir = tmp_dir.clone();
+    let recv_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        run_inbound_session(stream, &out_dir, &recv_cfg, None, |_, _, _| true).await
+    });
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::ConnectionRequest as i32),
+            connection_request: Some(ConnectionRequestFrame {
+                endpoint_id: Some("ANDR".into()),
+                endpoint_name: Some("Pixel-Test".into()),
+                mediums: vec![Medium::WifiHotspot as i32, Medium::WifiDirect as i32],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &req.encode_to_vec()).await.unwrap();
+
+    let (hs, cinit) = Ukey2ClientHandshake::start().unwrap();
+    write_frame(&mut stream, &cinit).await.unwrap();
+    let sinit = read_frame(&mut stream).await.unwrap();
+    let (cfin, mut ch) = hs.finish(&sinit).unwrap();
+    write_frame(&mut stream, &cfin).await.unwrap();
+
+    let acc = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(OfflineV1Frame {
+            r#type: Some(OfflineFrameType::ConnectionResponse as i32),
+            connection_response: Some(ConnectionResponseFrame {
+                status: Some(0),
+                response: Some(ResponseStatus::Accept as i32),
+                os_info: Some(OsInfo {
+                    r#type: Some(OsType::Android as i32),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    write_frame(&mut stream, &acc.encode_to_vec()).await.unwrap();
+    let _peer_resp = read_frame(&mut stream).await.unwrap();
+
+    let pke1 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&pke1).unwrap();
+    let pke2 = read_frame(&mut stream).await.unwrap();
+    let _ = ch.decrypt_frame(&pke2).unwrap();
+
+    let bwu_raw = read_frame(&mut stream).await.unwrap();
+    let bwu_frame = ch.decrypt_frame(&bwu_raw).unwrap();
+    let bwu = bwu_frame.v1.unwrap().bandwidth_upgrade_negotiation.unwrap();
+    assert_eq!(bwu.event_type, Some(BwuEventType::UpgradePathAvailable as i32));
+    assert!(
+        bwu.client_introduction.is_none(),
+        "Android UpgradePathAvailable must not include custom client_introduction token"
+    );
+    let info = bwu.upgrade_path_info.unwrap();
+    assert_eq!(info.medium, Some(Medium::WifiHotspot as i32));
+    let hs_creds = info.wifi_hotspot_credentials.unwrap();
+    assert_eq!(hs_creds.ssid.as_deref(), Some("DIRECT-QS-99"));
+    assert_eq!(hs_creds.password.as_deref(), Some("testpassword1"));
+    assert_eq!(hs_creds.gateway.as_deref(), Some("192.168.137.1"));
+    assert!(hs_creds.port.unwrap_or(0) > 0);
+    assert_eq!(hs_creds.frequency, Some(0));
+    assert_eq!(hs_creds.address_candidates.len(), 1);
+
+    drop(stream);
+    let _ = recv_task.await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
