@@ -115,6 +115,7 @@ namespace QuickShareUI
 
         // Root & Chrome Controls
         private Grid _rootGrid;
+        private Grid _darkGlowLayer;
         private Border _sidebarBorder;
         private Border _sidebarHairline;
         private TextBlock _brandTitle;
@@ -1009,31 +1010,36 @@ namespace QuickShareUI
             }
             else
             {
-                _bgWindow = B(11, 13, 22);
-                _bgSidebar = B(15, 18, 30);
-                _bgCard = B(21, 25, 42);
-                _bgElevated = B(28, 34, 56);
-                _bgInput = B(14, 17, 29);
-                _bgBtn = B(32, 39, 64);
-                _bgBtnHover = B(44, 53, 86);
-                _borderCard = B(42, 50, 82);
-                _borderSubtle = B(30, 37, 62);
-                _textPrimary = B(241, 245, 249);
-                _textMuted = B(156, 168, 198);
-                _textFaint = B(106, 118, 152);
+                _bgWindow = B(19, 19, 20);
+                _bgSidebar = B(24, 25, 27);
+                _bgCard = new SolidColorBrush(Color.FromArgb(228, 30, 31, 34));
+                _bgElevated = B(39, 41, 44);
+                _bgInput = B(22, 23, 25);
+                _bgBtn = B(42, 44, 48);
+                _bgBtnHover = B(54, 57, 62);
+                _borderCard = B(52, 54, 58);
+                _borderSubtle = B(40, 42, 46);
+                _textPrimary = B(236, 238, 241);
+                _textMuted = B(160, 164, 172);
+                _textFaint = B(112, 116, 124);
                 _accentTeal = B(66, 133, 244);    // Gemini Blue
                 _accentEmerald = B(167, 139, 250); // Gemini Violet
                 _accentAmber = B(236, 107, 148);  // Gemini Rose
                 _accentCoral = B(248, 113, 113);
                 _btnTextOnAccent = new SolidColorBrush(Colors.White);
-                _navActiveBg = B(26, 38, 72);
-                _navActiveBorder = B(66, 133, 244);
-                _peerSelectedBg = B(32, 41, 78);
-                _pillP2pBg = B(56, 30, 68);
-                _pillLanBg = B(24, 42, 78);
-                _pillOtherBg = B(38, 44, 58);
-                _switchOffBg = B(46, 56, 84);
-                _dropHoverBg = B(28, 38, 74);
+                _navActiveBg = B(38, 42, 54);
+                _navActiveBorder = B(96, 148, 244);
+                _peerSelectedBg = B(38, 42, 52);
+                _pillP2pBg = B(48, 34, 52);
+                _pillLanBg = B(32, 42, 56);
+                _pillOtherBg = B(40, 42, 46);
+                _switchOffBg = B(66, 69, 75);
+                _dropHoverBg = B(36, 40, 50);
+            }
+
+            if (_darkGlowLayer != null)
+            {
+                _darkGlowLayer.Visibility = light ? Visibility.Collapsed : Visibility.Visible;
             }
 
             Resources["BgWindow"] = _bgWindow;
@@ -1194,9 +1200,42 @@ namespace QuickShareUI
             Grid.SetColumn(_sidebarHairline, 1);
             _rootGrid.Children.Add(_sidebarHairline);
 
-            // Main Right Area
+            // Main Right Area (with subtle ambient Gemini glow in dark mode)
+            var rightShell = new Grid { ClipToBounds = true };
+            Grid.SetColumn(rightShell, 2);
+
+            _darkGlowLayer = new Grid
+            {
+                IsHitTestVisible = false,
+                ClipToBounds = true,
+                Visibility = _lightMode ? Visibility.Collapsed : Visibility.Visible
+            };
+            var glowTopRight = new RadialGradientBrush
+            {
+                Center = new Point(0.86, 0.08),
+                GradientOrigin = new Point(0.86, 0.08),
+                RadiusX = 0.58,
+                RadiusY = 0.62
+            };
+            glowTopRight.GradientStops.Add(new GradientStop(Color.FromArgb(48, 66, 133, 244), 0.0));
+            glowTopRight.GradientStops.Add(new GradientStop(Color.FromArgb(22, 155, 114, 203), 0.45));
+            glowTopRight.GradientStops.Add(new GradientStop(Color.FromArgb(0, 19, 19, 20), 1.0));
+            _darkGlowLayer.Children.Add(new Border { Background = glowTopRight });
+
+            var glowBottomLeft = new RadialGradientBrush
+            {
+                Center = new Point(0.14, 0.94),
+                GradientOrigin = new Point(0.14, 0.94),
+                RadiusX = 0.56,
+                RadiusY = 0.58
+            };
+            glowBottomLeft.GradientStops.Add(new GradientStop(Color.FromArgb(38, 155, 114, 203), 0.0));
+            glowBottomLeft.GradientStops.Add(new GradientStop(Color.FromArgb(18, 217, 101, 112), 0.48));
+            glowBottomLeft.GradientStops.Add(new GradientStop(Color.FromArgb(0, 19, 19, 20), 1.0));
+            _darkGlowLayer.Children.Add(new Border { Background = glowBottomLeft });
+            rightShell.Children.Add(_darkGlowLayer);
+
             var rightHost = new DockPanel();
-            Grid.SetColumn(rightHost, 2);
 
             _auroraBar = new Border
             {
@@ -1230,7 +1269,8 @@ namespace QuickShareUI
             }
             mainDock.Children.Add(_contentHost);
             rightHost.Children.Add(mainDock);
-            _rootGrid.Children.Add(rightHost);
+            rightShell.Children.Add(rightHost);
+            _rootGrid.Children.Add(rightShell);
 
             // Consent Overlay
             _consentOverlay = BuildConsentOverlay();
