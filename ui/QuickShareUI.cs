@@ -993,47 +993,47 @@ namespace QuickShareUI
                 _textPrimary = B(15, 23, 42);
                 _textMuted = B(71, 85, 105);
                 _textFaint = B(100, 116, 139);
-                _accentTeal = B(15, 118, 110);
-                _accentEmerald = B(4, 120, 87);
-                _accentAmber = B(180, 83, 9);
+                _accentTeal = B(26, 115, 232);    // Gemini Blue
+                _accentEmerald = B(124, 58, 237); // Gemini Violet
+                _accentAmber = B(190, 24, 93);    // Gemini Rose-Magenta
                 _accentCoral = B(185, 28, 28);
                 _btnTextOnAccent = new SolidColorBrush(Colors.White);
-                _navActiveBg = B(204, 251, 241);
-                _navActiveBorder = B(45, 212, 191);
-                _peerSelectedBg = B(230, 255, 250);
-                _pillP2pBg = B(254, 243, 199);
-                _pillLanBg = B(204, 251, 241);
+                _navActiveBg = B(224, 236, 255);
+                _navActiveBorder = B(96, 165, 250);
+                _peerSelectedBg = B(238, 242, 255);
+                _pillP2pBg = B(243, 232, 255);
+                _pillLanBg = B(219, 234, 254);
                 _pillOtherBg = B(226, 232, 240);
                 _switchOffBg = B(148, 163, 184);
-                _dropHoverBg = B(230, 255, 250);
+                _dropHoverBg = B(238, 242, 255);
             }
             else
             {
-                _bgWindow = B(9, 13, 20);
-                _bgSidebar = B(13, 18, 28);
-                _bgCard = B(18, 25, 38);
-                _bgElevated = B(24, 33, 50);
-                _bgInput = B(12, 17, 26);
-                _bgBtn = B(27, 38, 56);
-                _bgBtnHover = B(36, 51, 74);
-                _borderCard = B(33, 45, 66);
-                _borderSubtle = B(25, 35, 52);
+                _bgWindow = B(11, 13, 22);
+                _bgSidebar = B(15, 18, 30);
+                _bgCard = B(21, 25, 42);
+                _bgElevated = B(28, 34, 56);
+                _bgInput = B(14, 17, 29);
+                _bgBtn = B(32, 39, 64);
+                _bgBtnHover = B(44, 53, 86);
+                _borderCard = B(42, 50, 82);
+                _borderSubtle = B(30, 37, 62);
                 _textPrimary = B(241, 245, 249);
-                _textMuted = B(148, 163, 184);
-                _textFaint = B(100, 116, 139);
-                _accentTeal = B(45, 212, 191);
-                _accentEmerald = B(52, 211, 153);
-                _accentAmber = B(251, 191, 36);
+                _textMuted = B(156, 168, 198);
+                _textFaint = B(106, 118, 152);
+                _accentTeal = B(66, 133, 244);    // Gemini Blue
+                _accentEmerald = B(167, 139, 250); // Gemini Violet
+                _accentAmber = B(236, 107, 148);  // Gemini Rose
                 _accentCoral = B(248, 113, 113);
-                _btnTextOnAccent = B(9, 13, 20);
-                _navActiveBg = B(17, 50, 54);
-                _navActiveBorder = B(38, 122, 114);
-                _peerSelectedBg = B(19, 46, 58);
-                _pillP2pBg = B(66, 48, 16);
-                _pillLanBg = B(20, 60, 58);
+                _btnTextOnAccent = new SolidColorBrush(Colors.White);
+                _navActiveBg = B(26, 38, 72);
+                _navActiveBorder = B(66, 133, 244);
+                _peerSelectedBg = B(32, 41, 78);
+                _pillP2pBg = B(56, 30, 68);
+                _pillLanBg = B(24, 42, 78);
                 _pillOtherBg = B(38, 44, 58);
-                _switchOffBg = B(40, 53, 72);
-                _dropHoverBg = B(16, 42, 48);
+                _switchOffBg = B(46, 56, 84);
+                _dropHoverBg = B(28, 38, 74);
             }
 
             Resources["BgWindow"] = _bgWindow;
@@ -2349,7 +2349,7 @@ namespace QuickShareUI
             g.GradientStops.Add(new GradientStop(Color.FromRgb(66, 133, 244), 0.0));   // Gemini Blue
             g.GradientStops.Add(new GradientStop(Color.FromRgb(155, 114, 203), 0.36)); // Gemini Violet
             g.GradientStops.Add(new GradientStop(Color.FromRgb(217, 101, 112), 0.68)); // Gemini Rose
-            g.GradientStops.Add(new GradientStop(Color.FromRgb(45, 212, 191), 1.0));   // QuickShare Teal
+            g.GradientStops.Add(new GradientStop(Color.FromRgb(122, 168, 255), 1.0));  // Gemini Sky Blue
             g.Freeze();
             return g;
         }
@@ -2497,7 +2497,7 @@ namespace QuickShareUI
             Brush[] ringBrushes = {
                 new SolidColorBrush(Color.FromRgb(66, 133, 244)),
                 new SolidColorBrush(Color.FromRgb(155, 114, 203)),
-                new SolidColorBrush(Color.FromRgb(45, 212, 191))
+                new SolidColorBrush(Color.FromRgb(122, 168, 255))
             };
             for (int i = 0; i < 3; i++)
             {
