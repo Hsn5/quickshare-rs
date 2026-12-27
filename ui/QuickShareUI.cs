@@ -755,7 +755,7 @@ namespace QuickShareUI
                 ? "Direct Wi-Fi radio link active — bypasses your router."
                 : "Using local Wi-Fi router. Enable Direct P2P above to bypass router.";
             _p2pHintText.Foreground = hasP2pAp ? _accentAmber : _textMuted;
-            _qrStepWrap.Visibility = hasP2pAp ? Visibility.Visible : Visibility.Collapsed;
+            _qrStepWrap.Visibility = Visibility.Collapsed;
             UpdateQrSegmentedVisual();
 
             if (!running || (string.IsNullOrEmpty(qrUrl) && !hasP2pAp))
@@ -776,20 +776,23 @@ namespace QuickShareUI
                 }
                 if (showWifi)
                 {
-                    _qrSubLabel.Text = "Step 1: Scan with phone camera to join PC directly";
+                    _qrSubLabel.Text = "Scan with phone camera to join PC directly";
                     _qrSubLabel.Visibility = Visibility.Visible;
                     _qrUrlText.Text = string.Format("SSID: {0}   Pass: {1}", p2pSsid, p2pPass);
                     _qrUrlText.Foreground = _accentAmber;
-                    _qrNextBtn.Visibility = Visibility.Visible;
                     _qrCopyBtn.Visibility = Visibility.Collapsed;
+                    _qrNextBtn.Content = "Need browser upload? Show Drop Page QR →";
+                    _qrNextBtn.Visibility = Visibility.Visible;
                 }
                 else
                 {
-                    _qrSubLabel.Visibility = Visibility.Collapsed;
+                    _qrSubLabel.Text = hasP2pAp ? "Scan to open browser Drop Page" : "";
+                    _qrSubLabel.Visibility = hasP2pAp ? Visibility.Visible : Visibility.Collapsed;
                     _qrUrlText.Text = qrUrl ?? "";
                     _qrUrlText.Foreground = _accentTeal;
-                    _qrNextBtn.Visibility = Visibility.Collapsed;
                     _qrCopyBtn.Visibility = Visibility.Visible;
+                    _qrNextBtn.Content = "← Back to Join Wi-Fi Direct";
+                    _qrNextBtn.Visibility = hasP2pAp ? Visibility.Visible : Visibility.Collapsed;
                 }
             }
 
@@ -1700,14 +1703,26 @@ namespace QuickShareUI
                 Clipboard.SetText(_qrUrlText.Text ?? "");
                 ShowToast("Link copied to clipboard", false);
             };
-            _qrNextBtn = new Button { Content = "Next: Show Drop Page QR →", Style = (Style)Resources["PrimaryBtn"], Margin = new Thickness(0, 0, 8, 0), Visibility = Visibility.Collapsed };
-            _qrNextBtn.Click += (s, e) => { _qrViewWifi = false; _lastQrKey = ""; if (_lastState != null) ApplyStateToUi(_lastState); };
+            _qrNextBtn = new Button
+            {
+                Content = "Need browser upload? Show Drop Page QR →",
+                FontSize = 11.5,
+                Padding = new Thickness(8, 3, 8, 3),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Margin = new Thickness(0, 10, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Visibility = Visibility.Collapsed
+            };
+            Bind(_qrNextBtn, Button.ForegroundProperty, "TextMuted");
+            _qrNextBtn.Click += (s, e) => { _qrViewWifi = !_qrViewWifi; _lastQrKey = ""; if (_lastState != null) ApplyStateToUi(_lastState); };
             _qrOpenDlBtn = new Button { Content = "Open Downloads" };
             _qrOpenDlBtn.Click += (s, e) => OpenDownloads();
             btnRow.Children.Add(_qrCopyBtn);
-            btnRow.Children.Add(_qrNextBtn);
             btnRow.Children.Add(_qrOpenDlBtn);
             _qrActivePanel.Children.Add(btnRow);
+            _qrActivePanel.Children.Add(_qrNextBtn);
 
             _qrPausedPanel = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Visibility = Visibility.Collapsed };
             var pausedTitle = new TextBlock { Text = "Receiver is paused", FontSize = 15, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center };

@@ -36,9 +36,9 @@ const MAX_FRAME_LEN: usize = 5 * 1024 * 1024;
 const FILE_CHUNK_SIZE: usize = 512 * 1024;
 const PAYLOAD_ACK_INTERVAL: u64 = 8 * 1024 * 1024;
 const DEFAULT_KEEPALIVE_INTERVAL_MS: u64 = 5000;
-const DEFAULT_KEEPALIVE_TIMEOUT_MS: u64 = 30000;
-pub const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(45);
-pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(1800);
+const DEFAULT_KEEPALIVE_TIMEOUT_MS: u64 = 120_000;
+pub const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(7200);
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -434,7 +434,7 @@ fn make_payload_error(header: &PayloadHeader, offset: i64) -> OfflineFrame {
 
 async fn initiate_disconnection(stream: &mut TcpStream, channel: &mut SecureChannel) {
     let _ = send_encrypted_offline(stream, channel, &make_disconnection_request()).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -618,6 +618,7 @@ where
         conn_req.keep_alive_interval_millis,
         conn_req.keep_alive_timeout_millis,
     );
+    let ka_timeout = ka_timeout.max(IDLE_READ_TIMEOUT);
     let (remote_type, remote_name) = conn_req
         .endpoint_info
         .as_deref()
@@ -860,7 +861,7 @@ where
                     let (mut new_stream, peer_addr) = res?;
                     info!("Accepted P2P upgrade socket from {peer_addr}");
                     // Expect authenticated ClientIntroduction on new socket
-                    let Ok(intro_raw) = read_frame_timed(&mut new_stream, Duration::from_secs(5)).await else {
+                    let Ok(intro_raw) = read_frame_timed(&mut new_stream, Duration::from_secs(15)).await else {
                         warn!("Rejected upgrade socket from {peer_addr}: failed to read ClientIntroduction");
                         continue;
                     };
@@ -1734,6 +1735,7 @@ where
 
     // 7. Wait for receiver's SharingConnectionResponseFrame(Accept)
     let (ka_interval, ka_timeout) = negotiate_keepalive_durations(None, None);
+    let ka_timeout = ka_timeout.max(IDLE_READ_TIMEOUT);
     let mut keepalive_ticker = tokio::time::interval(ka_interval);
     keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive_ticker.tick().await;
@@ -1990,7 +1992,7 @@ where
     }
 
     // Wait for final PayloadReceivedAck for every payload, then exchange Disconnection
-    let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let remaining = disconnect_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -2133,7 +2135,7 @@ async fn handle_upgrade_path_available(
             continue;
         }
         if let Ok(Ok(mut new_stream)) =
-            tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await
+            tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addr)).await
         {
             let intro = OfflineFrame {
                 version: Some(OfflineVersion::V1 as i32),
@@ -2159,7 +2161,7 @@ async fn handle_upgrade_path_available(
             }
             if info.supports_client_introduction_ack.unwrap_or(false) {
                 let Ok(ack_raw) =
-                    read_frame_timed(&mut new_stream, Duration::from_secs(3)).await
+                    read_frame_timed(&mut new_stream, Duration::from_secs(8)).await
                 else {
                     continue;
                 };
