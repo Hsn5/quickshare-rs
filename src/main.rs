@@ -16,7 +16,7 @@ use quickshare_rs::ble::BleFastInit;
 use quickshare_rs::mdns::{
     discover_peers, gen_endpoint_id, parse_mdns_endpoint_info, DeviceType, MdnsAdvertiser,
 };
-use quickshare_rs::p2p::list_local_interfaces;
+use quickshare_rs::p2p::list_lan_interfaces;
 use quickshare_rs::proto::offline::OfflineFrame;
 use quickshare_rs::session::{
     run_inbound_session, run_outbound_session, OutboundPayload, SessionConfig,
@@ -147,7 +147,7 @@ async fn run_cli(cmd: Command) -> Result<()> {
             let local_addr = listener.local_addr()?;
             let endpoint_id = gen_endpoint_id();
 
-            let adv_ips: Vec<IpAddr> = list_local_interfaces()
+            let adv_ips: Vec<IpAddr> = list_lan_interfaces()
                 .into_iter()
                 .map(|i| IpAddr::V4(i.ip))
                 .collect();
@@ -179,6 +179,7 @@ async fn run_cli(cmd: Command) -> Result<()> {
                 prefer_p2p,
                 os_wifi_connect: false,
                 direct_ap: None,
+                lazy_p2p_ap: prefer_p2p,
             };
 
             let mut reannounce_tick = tokio::time::interval(Duration::from_secs(3));
@@ -260,6 +261,7 @@ async fn run_cli(cmd: Command) -> Result<()> {
                 prefer_p2p,
                 os_wifi_connect,
                 direct_ap: None,
+                lazy_p2p_ap: false,
             };
             let res = run_outbound_session(addr, OutboundPayload::Files(files), &cfg).await?;
             println!(
@@ -281,6 +283,7 @@ async fn run_cli(cmd: Command) -> Result<()> {
                 prefer_p2p,
                 os_wifi_connect: false,
                 direct_ap: None,
+                lazy_p2p_ap: false,
             };
             let res = run_outbound_session(addr, OutboundPayload::Text(text), &cfg).await?;
             println!(

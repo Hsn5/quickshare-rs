@@ -14,13 +14,12 @@ use crate::config::{is_windows_startup_enabled, set_windows_startup, AppConfig};
 use crate::mdns::{
     discover_peers_streaming, gen_endpoint_id, DeviceType, DiscoveredPeer, MdnsAdvertiser,
 };
-use crate::p2p::{classify_ip, list_local_interfaces, DirectApConfig, LocalInterface, TransportTier};
+use crate::p2p::{classify_ip, list_lan_interfaces, LocalInterface, TransportTier};
 use crate::qr_drop::QrDropServer;
 use crate::session::{
     run_inbound_session_with_progress, run_outbound_session_with_progress, OutboundPayload,
     SessionConfig, TransferProgress,
 };
-use crate::wifi_direct::WiFiDirectAp;
 
 #[derive(Clone)]
 struct RecentEntry {
@@ -102,7 +101,7 @@ impl DaemonCtx {
 pub async fn run_daemon(port: Option<u16>) -> Result<()> {
     let cfg = AppConfig::load();
     let startup_enabled = is_windows_startup_enabled();
-    let interfaces = list_local_interfaces();
+    let interfaces = list_lan_interfaces();
     let (ver_tx, _) = watch::channel(1u64);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -229,33 +228,6 @@ fn start_receiver_task(ctx: &DaemonCtx) {
 
     let c = ctx.clone();
     tokio::spawn(async move {
-        let _p2p_ap = if cfg.p2p_ap_enabled {
-            match WiFiDirectAp::start() {
-                Ok(ap) => {
-                    let wifi_qr = ap.wifi_qr_payload();
-                    {
-                        let mut st = c.state.lock().unwrap();
-                        st.p2p_ssid = Some(ap.ssid.clone());
-                        st.p2p_pass = Some(ap.password.clone());
-                        st.p2p_wifi_qr = Some(wifi_qr);
-                        st.is_p2p = true;
-                        st.push_log(format!("Direct P2P Hotspot active: SSID={}", ap.ssid));
-                    }
-                    c.bump();
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                    Some(ap)
-                }
-                Err(e) => {
-                    c.log(format!(
-                        "Direct P2P Hotspot unavailable ({e:#}), using Wi-Fi LAN"
-                    ));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         let listener =
             match TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await {
                 Ok(l) => l,
@@ -285,21 +257,13 @@ fn start_receiver_task(ctx: &DaemonCtx) {
         };
 
         let endpoint_id = gen_endpoint_id();
-        let ifaces = list_local_interfaces();
+        let ifaces = list_lan_interfaces();
         let adv_ips: Vec<IpAddr> = ifaces.iter().map(|i| IpAddr::V4(i.ip)).collect();
-        let p2p_ip = if _p2p_ap.is_some() {
-            ifaces
-                .iter()
-                .find(|i| i.tier == TransportTier::DirectP2p)
-                .map(|i| IpAddr::V4(i.ip))
-                .unwrap_or(IpAddr::V4(Ipv4Addr::new(192, 168, 137, 1)))
-        } else {
-            adv_ips
-                .first()
-                .copied()
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        };
-        let display_addr = SocketAddr::new(p2p_ip, local_addr.port());
+        let lan_ip = adv_ips
+            .first()
+            .copied()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let display_addr = SocketAddr::new(lan_ip, local_addr.port());
 
         let advertiser = match MdnsAdvertiser::start(
             endpoint_id,
@@ -420,32 +384,22 @@ fn start_receiver_task(ctx: &DaemonCtx) {
         {
             let mut st = c.state.lock().unwrap();
             st.receiver_addr = Some(display_addr);
-            st.is_p2p = _p2p_ap.is_some() || classify_ip(display_addr.ip()) == TransportTier::DirectP2p;
+            st.is_p2p = classify_ip(display_addr.ip()) == TransportTier::DirectP2p;
             st.interfaces = ifaces.clone();
             st.push_log(format!(
-                "Receiver listening on {display_addr} (mDNS _FC9F5ED42C8A._tcp.local.)"
+                "Receiver listening on {display_addr} (mDNS _FC9F5ED42C8A._tcp.local.; lazy P2P AP={})",
+                cfg.prefer_p2p && cfg.p2p_ap_enabled
             ));
         }
         c.bump();
-
-        let direct_ap = _p2p_ap.as_ref().map(|ap| {
-            let ap_ip = ifaces
-                .iter()
-                .find(|i| i.tier == TransportTier::DirectP2p)
-                .map(|i| i.ip);
-            DirectApConfig {
-                ssid: ap.ssid.clone(),
-                password: ap.password.clone(),
-                ip: ap_ip,
-            }
-        });
 
         let sess_cfg = SessionConfig {
             device_name: cfg.device_name.clone(),
             device_type: DeviceType::Laptop,
             prefer_p2p: cfg.prefer_p2p,
             os_wifi_connect: false,
-            direct_ap,
+            direct_ap: None,
+            lazy_p2p_ap: cfg.prefer_p2p && cfg.p2p_ap_enabled,
         };
 
         let mut last_iface_ips: Vec<Ipv4Addr> = ifaces.iter().map(|i| i.ip).collect();
@@ -457,7 +411,7 @@ fn start_receiver_task(ctx: &DaemonCtx) {
         loop {
             tokio::select! {
                 _ = reannounce_tick.tick() => {
-                    let cur_ifaces = list_local_interfaces();
+                    let cur_ifaces = list_lan_interfaces();
                     let mut cur_ips: Vec<Ipv4Addr> = cur_ifaces.iter().map(|i| i.ip).collect();
                     cur_ips.sort();
                     if cur_ips != last_iface_ips {
@@ -863,7 +817,7 @@ async fn handle_http_conn(mut stream: TcpStream, ctx: DaemonCtx, expected_token:
         ("POST", "/api/interfaces/refresh") => {
             {
                 let mut st = ctx.state.lock().unwrap();
-                st.interfaces = list_local_interfaces();
+                st.interfaces = list_lan_interfaces();
             }
             ctx.bump();
             write_http_resp(&mut stream, "200 OK", "text/plain", b"OK").await?;
@@ -920,6 +874,7 @@ fn start_outbound(ctx: &DaemonCtx, target: &str, text_payload: Option<String>) {
             prefer_p2p: st.config.prefer_p2p,
             os_wifi_connect: st.config.os_wifi_connect,
             direct_ap: None,
+            lazy_p2p_ap: false,
         };
         (pl, sc)
     };
@@ -1265,6 +1220,11 @@ fn ensure_windows_firewall_rule() -> Option<String> {
 
     let exe = std::env::current_exe().ok()?;
     let exe_str = exe.to_string_lossy().to_string();
+    if exe_str.contains('"') {
+        return Some(format!(
+            "Windows Firewall rule skipped: executable path contains quote character: {exe_str}"
+        ));
+    }
 
     let show = std::process::Command::new("netsh")
         .args(["advfirewall", "firewall", "show", "rule", &format!("name={RULE_NAME}"), "verbose"])
@@ -1285,32 +1245,33 @@ fn ensure_windows_firewall_rule() -> Option<String> {
     }
 
     let add = std::process::Command::new("netsh")
-        .args([
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            &format!("name={RULE_NAME}"),
-            "dir=in",
-            "action=allow",
-            &format!("program={exe_str}"),
-            "enable=yes",
-            "profile=private,domain",
-        ])
+        .arg("advfirewall")
+        .arg("firewall")
+        .arg("add")
+        .arg("rule")
+        .raw_arg(format!("name=\"{RULE_NAME}\""))
+        .arg("dir=in")
+        .arg("action=allow")
+        .raw_arg(format!("program=\"{exe_str}\""))
+        .arg("enable=yes")
+        .arg("profile=private,domain")
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
     match add {
         Ok(out) if out.status.success() => {
-            Some(format!("Added Windows Firewall inbound rule for {exe_str}"))
+            Some(format!("Added Windows Firewall inbound rule for \"{exe_str}\""))
         }
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let detail = if err.is_empty() { stdout } else { err };
-            Some(format!(
-                "Windows Firewall rule not added (run as Administrator if blocked): {detail}"
-            ))
+            let detail = match (stdout.is_empty(), err.is_empty()) {
+                (true, true) => format!("exit code {:?}", out.status.code()),
+                (false, true) => format!("exit code {:?}: {stdout}", out.status.code()),
+                (true, false) => format!("exit code {:?}: {err}", out.status.code()),
+                (false, false) => format!("exit code {:?}: {stdout} | {err}", out.status.code()),
+            };
+            Some(format!("Windows Firewall rule add failed ({detail})"))
         }
         Err(e) => Some(format!("Windows Firewall check failed: {e}")),
     }

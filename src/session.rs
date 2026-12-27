@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -15,10 +16,12 @@ use tracing::{debug, info, warn};
 use crate::crypto::{SecureChannel, Ukey2ClientHandshake, Ukey2ServerHandshake};
 use crate::mdns::{encode_endpoint_info_bytes, parse_endpoint_info_bytes, DeviceType};
 use crate::p2p::{
-    build_medium_metadata, build_p2p_socket_upgrade_frame, choose_direct_upgrade_frame,
+    build_medium_metadata, build_p2p_socket_upgrade_frame, build_upgrade_frame_for_ap,
     classify_ip, extract_upgrade_candidate, is_allowed_upgrade_addr, list_local_interfaces,
-    preferred_local_ip, preferred_mediums, try_join_p2p_wifi, DirectApConfig, TransportTier,
+    plan_direct_upgrade, preferred_local_ip_for_peer, preferred_mediums, try_join_p2p_wifi,
+    DirectApConfig, TransportTier,
 };
+use crate::wifi_direct::WiFiDirectAp;
 use crate::proto::offline::{
     BandwidthUpgradeNegotiationFrame, BwuEventType, ClientIntroduction, ClientIntroductionAck,
     ConnectionRequestFrame, ConnectionResponseFrame, ControlEventType, ControlMessage,
@@ -47,6 +50,7 @@ pub struct SessionConfig {
     pub prefer_p2p: bool,
     pub os_wifi_connect: bool,
     pub direct_ap: Option<DirectApConfig>,
+    pub lazy_p2p_ap: bool,
 }
 
 impl Default for SessionConfig {
@@ -57,6 +61,7 @@ impl Default for SessionConfig {
             prefer_p2p: true,
             os_wifi_connect: false,
             direct_ap: None,
+            lazy_p2p_ap: false,
         }
     }
 }
@@ -128,9 +133,128 @@ struct IncomingFile {
     path: PathBuf,
     part_path: PathBuf,
     file: Option<File>,
-    total_size: u64,
+    expected_size: Option<u64>,
     received: u64,
     last_acked: u64,
+}
+
+/// Ensures any registered `.part` files are deleted even if the session future
+/// is cancelled/dropped by `tokio::time::timeout`.
+#[derive(Clone, Default)]
+struct PartFileCleanupGuard {
+    paths: Arc<StdMutex<Vec<PathBuf>>>,
+}
+
+impl PartFileCleanupGuard {
+    fn register(&self, path: PathBuf) {
+        if let Ok(mut list) = self.paths.lock() {
+            if !list.contains(&path) {
+                list.push(path);
+            }
+        }
+    }
+
+    fn unregister(&self, path: &Path) {
+        if let Ok(mut list) = self.paths.lock() {
+            list.retain(|p| p != path);
+        }
+    }
+}
+
+impl Drop for PartFileCleanupGuard {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.paths) == 1 {
+            if let Ok(mut list) = self.paths.lock() {
+                for p in list.drain(..) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+/// Tracks optional outbound payload acknowledgements (`PAYLOAD_ACK` and
+/// deprecated `CONTROL/PAYLOAD_RECEIVED_ACK`) without requiring them for completion.
+#[derive(Debug, Default)]
+pub(crate) struct OutboundAckTracker {
+    pending_acks: HashMap<i64, u64>,
+    peer_error: Option<String>,
+}
+
+impl OutboundAckTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn track(&mut self, pid: i64, size: u64) {
+        self.pending_acks.insert(pid, size);
+    }
+
+    pub(crate) fn handle_payload_transfer(&mut self, pt: &PayloadTransferFrame) {
+        let pkt_type = PacketType::try_from(pt.packet_type.unwrap_or(0));
+        match pkt_type {
+            Ok(PacketType::PayloadAck) => {
+                let pid = pt
+                    .payload_header
+                    .as_ref()
+                    .and_then(|h| h.id)
+                    .unwrap_or(0);
+                self.pending_acks.remove(&pid);
+            }
+            Ok(PacketType::Control) => {
+                if let Some(cm) = pt.control_message.as_ref() {
+                    match ControlEventType::try_from(cm.event.unwrap_or(0)) {
+                        Ok(ControlEventType::PayloadReceivedAck) => {
+                            let pid = pt
+                                .payload_header
+                                .as_ref()
+                                .and_then(|h| h.id)
+                                .unwrap_or(0);
+                            let ack_off = cm.offset.unwrap_or(0).max(0) as u64;
+                            if self
+                                .pending_acks
+                                .get(&pid)
+                                .copied()
+                                .is_some_and(|exp| ack_off >= exp)
+                            {
+                                self.pending_acks.remove(&pid);
+                            }
+                        }
+                        Ok(ControlEventType::PayloadError) => {
+                            self.peer_error = Some("Peer reported PayloadError".to_string());
+                        }
+                        Ok(ControlEventType::PayloadCanceled) => {
+                            self.peer_error = Some("Peer reported PayloadCanceled".to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pending_empty(&self) -> bool {
+        self.pending_acks.is_empty()
+    }
+
+    pub(crate) fn finish(&mut self, all_bytes_written: bool) -> Result<()> {
+        self.pending_acks.clear();
+        if let Some(err) = self.peer_error.take() {
+            bail!("{err}");
+        }
+        if !all_bytes_written {
+            bail!("Transfer incomplete: not all payload bytes were written");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OutboundAckTracker {
+    fn drop(&mut self) {
+        self.pending_acks.clear();
+    }
 }
 
 fn make_part_path(dest: &Path) -> PathBuf {
@@ -139,10 +263,14 @@ fn make_part_path(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-async fn cleanup_part_files(files_map: &mut HashMap<i64, IncomingFile>) {
+async fn cleanup_part_files(
+    files_map: &mut HashMap<i64, IncomingFile>,
+    part_guard: &PartFileCleanupGuard,
+) {
     for (_, mut inc) in files_map.drain() {
         drop(inc.file.take());
         let _ = fs::remove_file(&inc.part_path).await;
+        part_guard.unregister(&inc.part_path);
     }
 }
 
@@ -570,17 +698,30 @@ where
     Fut: std::future::Future<Output = bool>,
     P: FnMut(TransferProgress),
 {
-    tokio::time::timeout(
+    let part_guard = PartFileCleanupGuard::default();
+    let res = tokio::time::timeout(
         DEFAULT_SESSION_TIMEOUT,
-        run_inbound_session_inner(stream, out_dir, cfg, p2p_upgrade_bind, consent_fn, progress_fn),
+        run_inbound_session_inner(
+            stream,
+            out_dir,
+            cfg,
+            p2p_upgrade_bind,
+            consent_fn,
+            progress_fn,
+            part_guard.clone(),
+        ),
     )
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "Inbound session exceeded overall {}s deadline",
-            DEFAULT_SESSION_TIMEOUT.as_secs()
-        )
-    })?
+    .await;
+    match res {
+        Ok(inner) => inner,
+        Err(_) => {
+            drop(part_guard);
+            bail!(
+                "Inbound session exceeded overall {}s deadline",
+                DEFAULT_SESSION_TIMEOUT.as_secs()
+            );
+        }
+    }
 }
 
 async fn run_inbound_session_inner<F, Fut, P>(
@@ -590,6 +731,7 @@ async fn run_inbound_session_inner<F, Fut, P>(
     p2p_upgrade_bind: Option<SocketAddr>,
     mut consent_fn: F,
     mut progress_fn: P,
+    part_guard: PartFileCleanupGuard,
 ) -> Result<ReceivedTransfer>
 where
     F: FnMut(String, String, String) -> Fut,
@@ -723,8 +865,14 @@ where
     };
     send_sharing_frame(&mut stream, &mut channel, &paired_enc).await?;
 
-    // 5. Optionally offer Direct P2P upgrade (Wi-Fi Direct SoftAP primary, then explicit bind / P2P iface)
+    // 5. Optionally offer Direct P2P upgrade:
+    //    - Explicit `cfg.direct_ap`: offer only if its backend matches a peer-supported medium.
+    //    - `cfg.lazy_p2p_ap`: start the exact AP backend matching the planned medium lazily,
+    //      and tear it down on upgrade timeout, failure, or session end.
+    //    - `p2p_upgrade_bind` (tests / explicit bind) or LAN interface on the peer's subnet
+    //      (never `192.168.137.1` / hotspot subnet for WIFI_LAN).
     let mut upgraded_to_p2p = false;
+    let mut active_lazy_ap: Option<WiFiDirectAp> = None;
     let upgrade_offer: Option<(TcpListener, BandwidthUpgradeNegotiationFrame, IpAddr, u16)> =
         if cfg.prefer_p2p {
             if let Some(ap) = cfg.direct_ap.as_ref() {
@@ -745,10 +893,61 @@ where
                 .ok();
                 if let Some(listener) = listener {
                     let port = listener.local_addr()?.port();
-                    if let Some(bwu) = choose_direct_upgrade_frame(&peer_mediums, ap, ap_v4, port) {
-                        Some((listener, bwu, IpAddr::V4(ap_v4), port))
-                    } else {
-                        None
+                    build_upgrade_frame_for_ap(&peer_mediums, ap, ap_v4, port)
+                        .map(|bwu| (listener, bwu, IpAddr::V4(ap_v4), port))
+                } else {
+                    None
+                }
+            } else if cfg.lazy_p2p_ap {
+                if let Some(target_medium) = plan_direct_upgrade(&peer_mediums, true) {
+                    match tokio::task::spawn_blocking(move || {
+                        WiFiDirectAp::start_for_medium(target_medium)
+                    })
+                    .await
+                    {
+                        Ok(Ok(ap)) => {
+                            let ap_cfg = DirectApConfig {
+                                kind: ap.kind(),
+                                ssid: ap.ssid.clone(),
+                                password: ap.password.clone(),
+                                ip: list_local_interfaces()
+                                    .into_iter()
+                                    .find(|i| i.tier == TransportTier::DirectP2p)
+                                    .map(|i| i.ip),
+                            };
+                            let ap_v4 = ap_cfg
+                                .ip
+                                .unwrap_or(std::net::Ipv4Addr::new(192, 168, 137, 1));
+                            let listener = TcpListener::bind(SocketAddr::new(
+                                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                                0,
+                            ))
+                            .await
+                            .ok();
+                            if let Some(listener) = listener {
+                                let port = listener.local_addr()?.port();
+                                if let Some(bwu) =
+                                    build_upgrade_frame_for_ap(&peer_mediums, &ap_cfg, ap_v4, port)
+                                {
+                                    active_lazy_ap = Some(ap);
+                                    Some((listener, bwu, IpAddr::V4(ap_v4), port))
+                                } else {
+                                    drop(ap);
+                                    None
+                                }
+                            } else {
+                                drop(ap);
+                                None
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            warn!("Lazy AP start for {target_medium:?} failed: {e:#}; staying on prior channel");
+                            None
+                        }
+                        Err(e) => {
+                            warn!("Lazy AP join error: {e}; staying on prior channel");
+                            None
+                        }
                     }
                 } else {
                     None
@@ -765,16 +964,20 @@ where
                 } else {
                     None
                 }
-            } else if let Some(p2p_iface) = preferred_local_ip() {
+            } else if let Some(lan_iface) =
+                preferred_local_ip_for_peer(stream.peer_addr().ok().map(|a| a.ip()))
+            {
                 let current_local = stream.local_addr().map(|a| a.ip()).ok();
-                if p2p_iface.tier == TransportTier::DirectP2p
-                    && current_local != Some(IpAddr::V4(p2p_iface.ip))
-                {
+                let same_subnet = match stream.peer_addr().map(|a| a.ip()).ok() {
+                    Some(IpAddr::V4(pv4)) => lan_iface.ip.octets()[..3] == pv4.octets()[..3],
+                    _ => false,
+                };
+                if same_subnet && current_local != Some(IpAddr::V4(lan_iface.ip)) {
                     if let Ok(listener) =
-                        TcpListener::bind(SocketAddr::new(IpAddr::V4(p2p_iface.ip), 0)).await
+                        TcpListener::bind(SocketAddr::new(IpAddr::V4(lan_iface.ip), 0)).await
                     {
                         let local = listener.local_addr()?;
-                        let bwu = build_p2p_socket_upgrade_frame(p2p_iface.ip, local.port());
+                        let bwu = build_p2p_socket_upgrade_frame(lan_iface.ip, local.port());
                         Some((listener, bwu, local.ip(), local.port()))
                     } else {
                         None
@@ -844,6 +1047,7 @@ where
             if tokio::time::Instant::now() >= *deadline {
                 warn!("BWU upgrade listener expired without authenticated peer connection");
                 pending_upgrade_listener = None;
+                active_lazy_ap = None;
             }
         }
         // If a P2P upgrade listener is active, race incoming upgrade connection against old stream
@@ -855,6 +1059,7 @@ where
                 _ = tokio::time::sleep_until(*upgrade_deadline) => {
                     warn!("BWU upgrade listener window elapsed");
                     pending_upgrade_listener = None;
+                    active_lazy_ap = None;
                     continue;
                 }
                 res = listener.accept() => {
@@ -1023,6 +1228,7 @@ where
                             "Peer reported BWU UpgradeFailure for medium={failed_med}; staying on prior channel"
                         );
                         pending_upgrade_listener = None;
+                        active_lazy_ap = None;
                     } else if bwu.event_type == Some(BwuEventType::UpgradePathRequest as i32) {
                         info!("Peer sent BWU UpgradePathRequest");
                     }
@@ -1098,12 +1304,21 @@ where
                                                         });
                                                     let dest = unique_path(out_dir.join(safe_name));
                                                     let fpid = fm.payload_id.unwrap_or(0);
-                                                    let fsize = fm.size.unwrap_or(0).max(0) as u64;
-                                                    summary_parts.push(format!(
-                                                        "{} ({} bytes)",
-                                                        dest.display(),
-                                                        fsize
-                                                    ));
+                                                    let expected_size = fm
+                                                        .size
+                                                        .filter(|&s| s >= 0)
+                                                        .map(|s| s as u64);
+                                                    match expected_size {
+                                                        Some(sz) => summary_parts.push(format!(
+                                                            "{} ({} bytes)",
+                                                            dest.display(),
+                                                            sz
+                                                        )),
+                                                        None => summary_parts.push(format!(
+                                                            "{} (unknown size)",
+                                                            dest.display()
+                                                        )),
+                                                    }
                                                     let part_path = make_part_path(&dest);
                                                     files_map.insert(
                                                         fpid,
@@ -1111,7 +1326,7 @@ where
                                                             path: dest,
                                                             part_path,
                                                             file: None,
-                                                            total_size: fsize,
+                                                            expected_size,
                                                             received: 0,
                                                             last_acked: 0,
                                                         },
@@ -1186,10 +1401,11 @@ where
                                                     accepted_transfer = true;
                                                     total_inbound_bytes = files_map
                                                         .values()
-                                                        .map(|i| i.total_size)
+                                                        .filter_map(|i| i.expected_size)
                                                         .sum();
                                                     recv_started = Some(Instant::now());
                                                     for inc in files_map.values_mut() {
+                                                        part_guard.register(inc.part_path.clone());
                                                         inc.file = Some(
                                                             File::create(&inc.part_path).await?,
                                                         );
@@ -1275,8 +1491,12 @@ where
                                     if let Some(mut f) = finished.file.take() {
                                         f.flush().await?;
                                     }
-                                    if finished.received == finished.total_size {
+                                    let size_ok = finished
+                                        .expected_size
+                                        .map_or(true, |exp| finished.received == exp);
+                                    if size_ok {
                                         fs::rename(&finished.part_path, &finished.path).await?;
+                                        part_guard.unregister(&finished.part_path);
                                         let _ = send_encrypted_offline(
                                             &mut stream,
                                             &mut channel,
@@ -1287,14 +1507,16 @@ where
                                         )
                                         .await;
                                         info!(
-                                            "Saved file {} ({} / {} bytes)",
+                                            "Saved file {} ({} / {:?} bytes)",
                                             finished.path.display(),
                                             finished.received,
-                                            finished.total_size
+                                            finished.expected_size
                                         );
                                         completed_files.push(finished.path);
                                     } else {
+                                        let exp = finished.expected_size.unwrap_or(0);
                                         let _ = fs::remove_file(&finished.part_path).await;
+                                        part_guard.unregister(&finished.part_path);
                                         let _ = send_encrypted_offline(
                                             &mut stream,
                                             &mut channel,
@@ -1308,7 +1530,7 @@ where
                                             "Size mismatch for {}: received {} of {} bytes",
                                             finished.path.display(),
                                             finished.received,
-                                            finished.total_size
+                                            exp
                                         );
                                         warn!("{msg}");
                                         partial_errors.push(msg);
@@ -1346,7 +1568,8 @@ where
             incomplete_names.join(", ")
         ));
     }
-    cleanup_part_files(&mut files_map).await;
+    cleanup_part_files(&mut files_map, &part_guard).await;
+    drop(active_lazy_ap);
 
     if let Err(e) = loop_res {
         partial_errors.push(format!("{e:#}"));
@@ -1549,15 +1772,34 @@ where
         .context("[stage: send PairedKeyEncryption]")?;
 
     // 5. Wait for peer's PairedKeyEncryption AND PairedKeyResult (in any order) + optional BWU
+    let (ka_interval, ka_timeout) = negotiate_keepalive_durations(None, None);
+    let ka_timeout = ka_timeout.max(IDLE_READ_TIMEOUT);
+    let mut keepalive_ticker = tokio::time::interval(ka_interval);
+    keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive_ticker.tick().await;
+    let mut last_peer_activity = tokio::time::Instant::now();
+    let mut reader = FrameReader::new();
+
     let mut upgraded_to_p2p = false;
     let mut pending_new_stream: Option<TcpStream> = None;
     let mut byte_buffers: HashMap<i64, Vec<u8>> = HashMap::new();
     let mut got_peer_paired_enc = false;
     let mut got_peer_paired_res = false;
     while !got_peer_paired_enc || !got_peer_paired_res || pending_new_stream.is_some() {
-        let raw = read_frame(&mut stream)
-            .await
-            .context("[stage: PairedKey handshake]")?;
+        let ka_deadline = last_peer_activity + ka_timeout;
+        let raw = tokio::select! {
+            _ = keepalive_ticker.tick() => {
+                let _ = send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ping()).await;
+                continue;
+            }
+            _ = tokio::time::sleep_until(ka_deadline) => {
+                bail!("[stage: PairedKey] Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
+            }
+            res = reader.next_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
+                last_peer_activity = tokio::time::Instant::now();
+                res.context("[stage: PairedKey handshake]")?
+            }
+        };
         let offline = channel
             .decrypt_frame(&raw)
             .context("[stage: decrypt PairedKey frame]")?;
@@ -1597,6 +1839,7 @@ where
                     {
                         if let Some(new_stream) = pending_new_stream.take() {
                             stream = new_stream;
+                            reader.clear();
                             upgraded_to_p2p = true;
                         }
                     }
@@ -1734,14 +1977,6 @@ where
     log_fn("Introduction sent — waiting for receiver to Accept...".to_string());
 
     // 7. Wait for receiver's SharingConnectionResponseFrame(Accept)
-    let (ka_interval, ka_timeout) = negotiate_keepalive_durations(None, None);
-    let ka_timeout = ka_timeout.max(IDLE_READ_TIMEOUT);
-    let mut keepalive_ticker = tokio::time::interval(ka_interval);
-    keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    keepalive_ticker.tick().await;
-    let mut last_peer_activity = tokio::time::Instant::now();
-    let mut reader = FrameReader::new();
-
     let mut accepted = false;
     while !accepted || pending_new_stream.is_some() {
         let ka_deadline = last_peer_activity + ka_timeout;
@@ -1846,7 +2081,7 @@ where
     let mut last_ka_sent = Instant::now();
     let peer_label = addr.to_string();
     let mut bytes_sent: u64 = 0;
-    let mut pending_acks: HashMap<i64, u64> = HashMap::new();
+    let mut ack_tracker = OutboundAckTracker::new();
     for (pid, path, size) in file_entries {
         let mut f = File::open(&path).await?;
         let fname = path
@@ -1888,7 +2123,7 @@ where
                 send_encrypted_offline(&mut stream, &mut channel, &last_frame)
                     .await
                     .context("[stage: send file LAST_CHUNK]")?;
-                pending_acks.insert(pid, offset);
+                ack_tracker.track(pid, offset);
                 break;
             }
             let data_frame = OfflineFrame {
@@ -1987,23 +2222,23 @@ where
         send_encrypted_offline(&mut stream, &mut channel, &last)
             .await
             .context("[stage: send text LAST_CHUNK]")?;
-        pending_acks.insert(pid, total as u64);
+        ack_tracker.track(pid, total as u64);
         bytes_sent += total as u64;
     }
 
-    // Wait for final PayloadReceivedAck for every payload, then exchange Disconnection
+    // Wait briefly for optional PAYLOAD_ACK / PAYLOAD_RECEIVED_ACK or clean Disconnection.
+    // All bytes are already written, so missing acks are NOT a failure; only explicit
+    // PayloadError / PayloadCanceled from the peer fails the transfer.
     let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let remaining = disconnect_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            if pending_acks.is_empty() {
-                let _ = send_encrypted_offline(
-                    &mut stream,
-                    &mut channel,
-                    &make_disconnection_request(),
-                )
-                .await;
-            }
+            let _ = send_encrypted_offline(
+                &mut stream,
+                &mut channel,
+                &make_disconnection_request(),
+            )
+            .await;
             break;
         }
         match tokio::time::timeout(remaining, reader.next_frame(&mut stream)).await {
@@ -2013,33 +2248,9 @@ where
                         match OfflineFrameType::try_from(v1.r#type.unwrap_or(0)) {
                             Ok(OfflineFrameType::PayloadTransfer) => {
                                 if let Some(pt) = v1.payload_transfer {
-                                    if pt.packet_type == Some(PacketType::Control as i32) {
-                                        if let Some(cm) = pt.control_message {
-                                            match ControlEventType::try_from(cm.event.unwrap_or(0))
-                                            {
-                                                Ok(ControlEventType::PayloadReceivedAck) => {
-                                                    let pid = pt
-                                                        .payload_header
-                                                        .as_ref()
-                                                        .and_then(|h| h.id)
-                                                        .unwrap_or(0);
-                                                    let ack_off =
-                                                        cm.offset.unwrap_or(0).max(0) as u64;
-                                                    if pending_acks
-                                                        .get(&pid)
-                                                        .copied()
-                                                        .is_some_and(|exp| ack_off >= exp)
-                                                    {
-                                                        pending_acks.remove(&pid);
-                                                    }
-                                                }
-                                                Ok(ControlEventType::PayloadError)
-                                                | Ok(ControlEventType::PayloadCanceled) => {
-                                                    bail!("Peer reported payload error or cancellation");
-                                                }
-                                                _ => {}
-                                            }
-                                        }
+                                    ack_tracker.handle_payload_transfer(&pt);
+                                    if ack_tracker.peer_error.is_some() {
+                                        break;
                                     }
                                 }
                             }
@@ -2075,29 +2286,22 @@ where
                 }
             }
             Ok(Err(_)) => {
-                // Receiver closed socket.
+                // Receiver closed socket cleanly after receiving all bytes.
                 break;
             }
             Err(_) => {
-                if pending_acks.is_empty() {
-                    let _ = send_encrypted_offline(
-                        &mut stream,
-                        &mut channel,
-                        &make_disconnection_request(),
-                    )
-                    .await;
-                }
+                let _ = send_encrypted_offline(
+                    &mut stream,
+                    &mut channel,
+                    &make_disconnection_request(),
+                )
+                .await;
                 break;
             }
         }
     }
 
-    if !pending_acks.is_empty() {
-        bail!(
-            "Transfer failed: peer did not acknowledge {} payload(s)",
-            pending_acks.len()
-        );
-    }
+    ack_tracker.finish(true)?;
 
     Ok(SentTransfer {
         remote_name: addr.to_string(),
@@ -2269,5 +2473,99 @@ mod tests {
         assert!(cancelled_ticks >= 2, "expected multiple select cancellations");
         assert_eq!(received, expected);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn outbound_ack_tracker_succeeds_with_no_ack() {
+        let mut tracker = OutboundAckTracker::new();
+        tracker.track(101, 4096);
+        assert!(!tracker.is_pending_empty());
+        assert!(tracker.finish(true).is_ok());
+        assert!(tracker.is_pending_empty());
+    }
+
+    #[test]
+    fn outbound_ack_tracker_handles_payload_ack_and_received_ack() {
+        let mut tracker = OutboundAckTracker::new();
+        tracker.track(10, 500);
+        tracker.track(20, 1024);
+
+        // Modern PacketType::PayloadAck
+        let pt1 = PayloadTransferFrame {
+            packet_type: Some(PacketType::PayloadAck as i32),
+            payload_header: Some(PayloadHeader {
+                id: Some(10),
+                ..Default::default()
+            }),
+            payload_chunk: None,
+            control_message: None,
+        };
+        tracker.handle_payload_transfer(&pt1);
+
+        // Legacy Control / PayloadReceivedAck
+        let pt2 = PayloadTransferFrame {
+            packet_type: Some(PacketType::Control as i32),
+            payload_header: Some(PayloadHeader {
+                id: Some(20),
+                ..Default::default()
+            }),
+            payload_chunk: None,
+            control_message: Some(ControlMessage {
+                event: Some(ControlEventType::PayloadReceivedAck as i32),
+                offset: Some(1024),
+            }),
+        };
+        tracker.handle_payload_transfer(&pt2);
+
+        assert!(tracker.is_pending_empty());
+        assert!(tracker.finish(true).is_ok());
+    }
+
+    #[test]
+    fn outbound_ack_tracker_succeeds_on_clean_disconnect_and_clears_pending() {
+        let mut tracker = OutboundAckTracker::new();
+        tracker.track(99, 8192);
+        // Simulate clean disconnect before any ack arrives
+        assert!(tracker.finish(true).is_ok());
+        assert!(tracker.is_pending_empty());
+    }
+
+    #[test]
+    fn outbound_ack_tracker_fails_on_payload_error() {
+        let mut tracker = OutboundAckTracker::new();
+        tracker.track(55, 100);
+        let pt = PayloadTransferFrame {
+            packet_type: Some(PacketType::Control as i32),
+            payload_header: Some(PayloadHeader {
+                id: Some(55),
+                ..Default::default()
+            }),
+            payload_chunk: None,
+            control_message: Some(ControlMessage {
+                event: Some(ControlEventType::PayloadError as i32),
+                offset: Some(10),
+            }),
+        };
+        tracker.handle_payload_transfer(&pt);
+        assert!(tracker.finish(true).is_err());
+        assert!(tracker.is_pending_empty());
+    }
+
+    #[tokio::test]
+    async fn part_cleanup_guard_removes_part_on_timeout() {
+        let tmp = std::env::temp_dir().join("quickshare_rs_timeout_part_test.bin.part");
+        std::fs::write(&tmp, b"partial").unwrap();
+        let guard = PartFileCleanupGuard::default();
+        guard.register(tmp.clone());
+
+        let timed = tokio::time::timeout(Duration::from_millis(30), async {
+            let _g = guard.clone();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        })
+        .await;
+        assert!(timed.is_err());
+        assert!(tmp.exists(), "still registered until outer guard drops");
+        drop(guard);
+        assert!(!tmp.exists(), "outer timeout drop must delete .part file");
     }
 }

@@ -8,6 +8,7 @@ use crate::proto::offline::{
     ServiceAddress, UpgradePathInfo, WifiDirectAuthType, WifiDirectCredentials,
     WifiHotspotCredentials, WifiLanSocket,
 };
+use crate::wifi_direct::ApBackendKind;
 
 /// Transport priority tier. Lower enum variant = higher preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -113,14 +114,24 @@ pub fn list_local_interfaces() -> Vec<LocalInterface> {
     out
 }
 
+/// Enumerate non-hotspot LAN IPv4 interfaces (excludes `192.168.137.0/24`, `192.168.49.0/24`,
+/// and Direct/Hotspot adapters so WIFI_LAN never advertises an unroutable hotspot address).
+pub fn list_lan_interfaces() -> Vec<LocalInterface> {
+    list_local_interfaces()
+        .into_iter()
+        .filter(|i| i.tier != TransportTier::DirectP2p)
+        .collect()
+}
+
 /// Pick the highest-priority local IPv4 interface (Direct P2P preferred over LAN).
 pub fn preferred_local_ip() -> Option<LocalInterface> {
     list_local_interfaces().into_iter().next()
 }
 
-/// Pick the best local interface for a given peer IP, preferring the same `/24` subnet.
+/// Pick the best LAN interface for a given peer IP, preferring the same `/24` subnet
+/// and never returning a Direct P2P / hotspot interface (`192.168.137.x` / `192.168.49.x`).
 pub fn preferred_local_ip_for_peer(peer_ip: Option<IpAddr>) -> Option<LocalInterface> {
-    let ifaces = list_local_interfaces();
+    let ifaces = list_lan_interfaces();
     if let Some(IpAddr::V4(pv4)) = peer_ip {
         if let Some(same) = ifaces
             .iter()
@@ -145,9 +156,10 @@ pub fn preferred_mediums(prefer_p2p: bool) -> Vec<i32> {
     }
 }
 
-/// Build `MediumMetadata` advertising P2P capabilities and best local IP.
+/// Build `MediumMetadata` advertising P2P capabilities and best LAN IP.
+/// Never advertises an auth type (e.g. `WIFI_DIRECT_WITH_DEVICE_NAME`) that our upgrade frame cannot satisfy.
 pub fn build_medium_metadata(prefer_p2p: bool) -> MediumMetadata {
-    let best_ip = preferred_local_ip().map(|i| i.ip.octets().to_vec());
+    let best_ip = preferred_local_ip_for_peer(None).map(|i| i.ip.octets().to_vec());
     MediumMetadata {
         supports_5_ghz: Some(true),
         ip_address: best_ip,
@@ -160,10 +172,7 @@ pub fn build_medium_metadata(prefer_p2p: bool) -> MediumMetadata {
             support_wifi_hotspot_client: Some(prefer_p2p),
         }),
         supported_wifi_direct_auth_types: if prefer_p2p {
-            vec![
-                WifiDirectAuthType::WifiDirectWithDeviceName as i32,
-                WifiDirectAuthType::WifiDirectWithPassword as i32,
-            ]
+            vec![WifiDirectAuthType::WifiDirectWithPassword as i32]
         } else {
             vec![]
         },
@@ -171,8 +180,45 @@ pub fn build_medium_metadata(prefer_p2p: bool) -> MediumMetadata {
     }
 }
 
+/// Verify that every advertised `WifiDirectAuthType` in `MediumMetadata` can be satisfied
+/// by the credentials carried in `bwu`'s `WifiDirectCredentials`.
+pub fn validate_direct_credentials_consistency(
+    meta: &MediumMetadata,
+    bwu: &BandwidthUpgradeNegotiationFrame,
+) -> Result<(), &'static str> {
+    let Some(creds) = bwu
+        .upgrade_path_info
+        .as_ref()
+        .and_then(|u| u.wifi_direct_credentials.as_ref())
+    else {
+        return Ok(());
+    };
+    for &auth in &meta.supported_wifi_direct_auth_types {
+        if auth == WifiDirectAuthType::WifiDirectWithPassword as i32 {
+            let ok = creds.ssid.as_deref().is_some_and(|s| !s.is_empty())
+                && creds.password.as_deref().is_some_and(|p| p.len() >= 8);
+            if !ok {
+                return Err("WIFI_DIRECT_WITH_PASSWORD advertised without ssid+password");
+            }
+        } else if auth == WifiDirectAuthType::WifiDirectWithDeviceName as i32 {
+            let ok = creds.device_name.as_deref().is_some_and(|d| !d.is_empty())
+                && creds.pin.as_deref().is_some_and(|p| !p.is_empty());
+            if !ok {
+                return Err("WIFI_DIRECT_WITH_DEVICE_NAME advertised without device_name+pin");
+            }
+        } else if auth == WifiDirectAuthType::WifiDirectWithPin as i32 {
+            let ok = creds.pin.as_deref().is_some_and(|p| !p.is_empty());
+            if !ok {
+                return Err("WIFI_DIRECT_WITH_PIN advertised without pin");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectApConfig {
+    pub kind: ApBackendKind,
     pub ssid: String,
     pub password: String,
     pub ip: Option<Ipv4Addr>,
@@ -233,19 +279,41 @@ pub fn build_wifi_hotspot_upgrade_frame(
     }
 }
 
-/// Choose the best native BWU upgrade frame for an active SoftAP based on the peer's advertised mediums.
-pub fn choose_direct_upgrade_frame(
+/// Decide which direct medium/AP backend to start for a peer based on its advertised mediums.
+pub fn plan_direct_upgrade(peer_mediums: &[i32], prefer_p2p: bool) -> Option<Medium> {
+    if !prefer_p2p {
+        return None;
+    }
+    if peer_mediums.is_empty() || peer_mediums.contains(&(Medium::WifiHotspot as i32)) {
+        Some(Medium::WifiHotspot)
+    } else if peer_mediums.contains(&(Medium::WifiDirect as i32)) {
+        Some(Medium::WifiDirect)
+    } else {
+        None
+    }
+}
+
+/// Build the BWU upgrade frame matching an already-started AP backend.
+/// Returns `None` if the started backend does not match any medium the peer supports,
+/// so we never advertise a mismatched medium.
+pub fn build_upgrade_frame_for_ap(
     peer_mediums: &[i32],
     ap: &DirectApConfig,
     gateway_ip: Ipv4Addr,
     port: u16,
 ) -> Option<BandwidthUpgradeNegotiationFrame> {
-    if peer_mediums.is_empty() || peer_mediums.contains(&(Medium::WifiHotspot as i32)) {
-        Some(build_wifi_hotspot_upgrade_frame(ap, gateway_ip, port))
-    } else if peer_mediums.contains(&(Medium::WifiDirect as i32)) {
-        Some(build_wifi_direct_upgrade_frame(ap, gateway_ip, port))
-    } else {
-        None
+    let supports_hotspot =
+        peer_mediums.is_empty() || peer_mediums.contains(&(Medium::WifiHotspot as i32));
+    let supports_direct =
+        peer_mediums.is_empty() || peer_mediums.contains(&(Medium::WifiDirect as i32));
+    match ap.kind {
+        ApBackendKind::MobileHotspot if supports_hotspot => {
+            Some(build_wifi_hotspot_upgrade_frame(ap, gateway_ip, port))
+        }
+        ApBackendKind::WiFiDirect if supports_direct => {
+            Some(build_wifi_direct_upgrade_frame(ap, gateway_ip, port))
+        }
+        _ => None,
     }
 }
 
@@ -542,6 +610,7 @@ mod tests {
     #[test]
     fn build_wifi_direct_upgrade_frame_sets_wifi_direct_medium() {
         let ap = DirectApConfig {
+            kind: ApBackendKind::WiFiDirect,
             ssid: "DIRECT-QS-TEST".to_string(),
             password: "pass1234".to_string(),
             ip: Some(Ipv4Addr::new(192, 168, 137, 1)),
@@ -606,49 +675,96 @@ mod tests {
     }
 
     #[test]
-    fn build_wifi_hotspot_upgrade_frame_and_medium_choice() {
+    fn medium_metadata_and_wifi_direct_frame_are_consistent() {
+        let meta = build_medium_metadata(true);
+        assert_eq!(
+            meta.supported_wifi_direct_auth_types,
+            vec![WifiDirectAuthType::WifiDirectWithPassword as i32]
+        );
         let ap = DirectApConfig {
+            kind: ApBackendKind::WiFiDirect,
+            ssid: "DIRECT-QS-AUTH".to_string(),
+            password: "pass12345".to_string(),
+            ip: Some(Ipv4Addr::new(192, 168, 49, 1)),
+        };
+        let frame = build_wifi_direct_upgrade_frame(&ap, Ipv4Addr::new(192, 168, 49, 1), 41000);
+        assert!(validate_direct_credentials_consistency(&meta, &frame).is_ok());
+
+        // Mismatched metadata claiming WITH_DEVICE_NAME must be rejected
+        let mut bad_meta = meta.clone();
+        bad_meta
+            .supported_wifi_direct_auth_types
+            .push(WifiDirectAuthType::WifiDirectWithDeviceName as i32);
+        assert!(validate_direct_credentials_consistency(&bad_meta, &frame).is_err());
+    }
+
+    #[test]
+    fn ap_backend_and_medium_decision_never_mismatches() {
+        let gw = Ipv4Addr::new(192, 168, 137, 1);
+        let hs_ap = DirectApConfig {
+            kind: ApBackendKind::MobileHotspot,
             ssid: "DIRECT-QS-AP".to_string(),
             password: "secretpassword".to_string(),
-            ip: Some(Ipv4Addr::new(192, 168, 137, 1)),
+            ip: Some(gw),
         };
-        let gw = Ipv4Addr::new(192, 168, 137, 1);
-        let frame = build_wifi_hotspot_upgrade_frame(&ap, gw, 54321);
-        let info = frame.upgrade_path_info.unwrap();
-        assert_eq!(info.medium, Some(Medium::WifiHotspot as i32));
-        let hs = info.wifi_hotspot_credentials.unwrap();
-        assert_eq!(hs.ssid.as_deref(), Some("DIRECT-QS-AP"));
-        assert_eq!(hs.password.as_deref(), Some("secretpassword"));
-        assert_eq!(hs.gateway.as_deref(), Some("192.168.137.1"));
-        assert_eq!(hs.port, Some(54321));
-        assert_eq!(hs.frequency, Some(0));
-        assert_eq!(hs.address_candidates.len(), 1);
+        let wd_ap = DirectApConfig {
+            kind: ApBackendKind::WiFiDirect,
+            ssid: "DIRECT-QS-WD".to_string(),
+            password: "secretpassword".to_string(),
+            ip: Some(gw),
+        };
 
-        // Prefers WifiHotspot when both are advertised or when empty
-        let empty_choice = choose_direct_upgrade_frame(&[], &ap, gw, 54321).unwrap();
         assert_eq!(
-            empty_choice.upgrade_path_info.unwrap().medium,
+            plan_direct_upgrade(&[Medium::WifiHotspot as i32], true),
+            Some(Medium::WifiHotspot)
+        );
+        assert_eq!(
+            plan_direct_upgrade(&[Medium::WifiDirect as i32], true),
+            Some(Medium::WifiDirect)
+        );
+        assert_eq!(
+            plan_direct_upgrade(&[Medium::WifiLan as i32], true),
+            None
+        );
+
+        let frame = build_upgrade_frame_for_ap(&[Medium::WifiHotspot as i32], &hs_ap, gw, 54321)
+            .unwrap();
+        assert_eq!(
+            frame.upgrade_path_info.unwrap().medium,
             Some(Medium::WifiHotspot as i32)
         );
-        let both_choice = choose_direct_upgrade_frame(
-            &[Medium::WifiDirect as i32, Medium::WifiHotspot as i32],
-            &ap,
-            gw,
-            54321,
-        )
-        .unwrap();
-        assert_eq!(
-            both_choice.upgrade_path_info.unwrap().medium,
-            Some(Medium::WifiHotspot as i32)
+
+        // MobileHotspot AP must NEVER be offered as WifiDirect
+        assert!(
+            build_upgrade_frame_for_ap(&[Medium::WifiDirect as i32], &hs_ap, gw, 54321).is_none()
         );
-        // Falls back to WifiDirect when only WifiDirect is advertised
-        let wd_choice =
-            choose_direct_upgrade_frame(&[Medium::WifiDirect as i32], &ap, gw, 54321).unwrap();
+        // WiFiDirect AP must NEVER be offered as WifiHotspot
+        assert!(
+            build_upgrade_frame_for_ap(&[Medium::WifiHotspot as i32], &wd_ap, gw, 54321).is_none()
+        );
+        // Matching WiFiDirect AP succeeds
+        let wd_frame =
+            build_upgrade_frame_for_ap(&[Medium::WifiDirect as i32], &wd_ap, gw, 54321).unwrap();
         assert_eq!(
-            wd_choice.upgrade_path_info.unwrap().medium,
+            wd_frame.upgrade_path_info.unwrap().medium,
             Some(Medium::WifiDirect as i32)
         );
-        // Returns None when peer only supports WifiLan
-        assert!(choose_direct_upgrade_frame(&[Medium::WifiLan as i32], &ap, gw, 54321).is_none());
+    }
+
+    #[test]
+    fn lan_interfaces_exclude_hotspot_subnet() {
+        for iface in list_lan_interfaces() {
+            assert_ne!(iface.tier, TransportTier::DirectP2p);
+            assert_ne!(
+                iface.ip.octets()[..3],
+                [192, 168, 137],
+                "LAN list must not include hotspot subnet"
+            );
+            assert_ne!(
+                iface.ip.octets()[..3],
+                [192, 168, 49],
+                "LAN list must not include Wi-Fi Direct GO subnet"
+            );
+        }
     }
 }

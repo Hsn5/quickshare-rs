@@ -17,6 +17,12 @@ mod imp {
     };
     use windows::Security::Credentials::PasswordCredential;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ApBackendKind {
+        MobileHotspot,
+        WiFiDirect,
+    }
+
     enum ApBackend {
         MobileHotspot {
             manager: NetworkOperatorTetheringManager,
@@ -56,6 +62,23 @@ mod imp {
                     warn!("Windows Mobile Hotspot unavailable ({e:#}); falling back to Wi-Fi Direct GO");
                     Self::start_wifi_direct_legacy()
                 }
+            }
+        }
+
+        /// Start the specific AP backend required for the negotiated Nearby Connections medium.
+        /// Never silently substitutes a different backend whose wire credentials wouldn't match.
+        pub fn start_for_medium(medium: crate::proto::offline::Medium) -> Result<Self> {
+            match medium {
+                crate::proto::offline::Medium::WifiHotspot => Self::start_mobile_hotspot(),
+                crate::proto::offline::Medium::WifiDirect => Self::start_wifi_direct_legacy(),
+                other => Err(anyhow!("No AP backend implemented for medium {other:?}")),
+            }
+        }
+
+        pub fn kind(&self) -> ApBackendKind {
+            match &self.backend {
+                ApBackend::MobileHotspot { .. } => ApBackendKind::MobileHotspot,
+                ApBackend::WiFiDirect(_) => ApBackendKind::WiFiDirect,
             }
         }
 
@@ -226,6 +249,12 @@ mod imp {
 mod imp {
     use anyhow::{anyhow, Result};
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ApBackendKind {
+        MobileHotspot,
+        WiFiDirect,
+    }
+
     pub struct WiFiDirectAp {
         pub ssid: String,
         pub password: String,
@@ -236,13 +265,21 @@ mod imp {
             Err(anyhow!("Wi-Fi Direct AP is only supported on Windows"))
         }
 
+        pub fn start_for_medium(_medium: crate::proto::offline::Medium) -> Result<Self> {
+            Err(anyhow!("Wi-Fi Direct AP is only supported on Windows"))
+        }
+
+        pub fn kind(&self) -> ApBackendKind {
+            ApBackendKind::WiFiDirect
+        }
+
         pub fn wifi_qr_payload(&self) -> String {
             format_wifi_qr(&self.ssid, &self.password)
         }
     }
 }
 
-pub use imp::WiFiDirectAp;
+pub use imp::{ApBackendKind, WiFiDirectAp};
 
 pub fn format_wifi_qr(ssid: &str, password: &str) -> String {
     format!(
