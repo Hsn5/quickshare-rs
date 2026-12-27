@@ -166,6 +166,63 @@ pub async fn read_frame_timed(stream: &mut TcpStream, timeout: Duration) -> Resu
         .map_err(|_| anyhow!("Frame read timed out after {}s", timeout.as_secs()))?
 }
 
+/// Cancel-safe length-prefixed frame reader for use inside `tokio::select!`.
+/// Buffered bytes are retained across cancelled polls so keepalives or timers
+/// never corrupt an in-flight frame.
+pub struct FrameReader {
+    buf: Vec<u8>,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    pub async fn next_frame(&mut self, stream: &mut TcpStream) -> Result<Vec<u8>> {
+        loop {
+            if self.buf.len() >= 4 {
+                let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
+                    as usize;
+                if len == 0 || len > MAX_FRAME_LEN {
+                    bail!("Invalid frame length: {len}");
+                }
+                if self.buf.len() >= 4 + len {
+                    let frame = self.buf[4..4 + len].to_vec();
+                    self.buf.drain(0..4 + len);
+                    return Ok(frame);
+                }
+                self.buf.reserve((4 + len).saturating_sub(self.buf.len()));
+            }
+            let n = stream.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                bail!("early eof");
+            }
+        }
+    }
+
+    pub async fn next_frame_timed(
+        &mut self,
+        stream: &mut TcpStream,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        tokio::time::timeout(timeout, self.next_frame(stream))
+            .await
+            .map_err(|_| anyhow!("Frame read timed out after {}s", timeout.as_secs()))?
+    }
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Write a 4-byte big-endian length-prefixed frame.
 pub async fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
     let len = u32::try_from(data.len()).context("frame too large")?;
@@ -777,6 +834,7 @@ where
     keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive_ticker.tick().await;
     let mut last_peer_activity = tokio::time::Instant::now();
+    let mut reader = FrameReader::new();
 
     let loop_res: Result<()> = async {
         loop {
@@ -861,7 +919,7 @@ where
                 _ = tokio::time::sleep_until(ka_deadline) => {
                     bail!("Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
                 }
-                msg = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
+                msg = reader.next_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
                     last_peer_activity = tokio::time::Instant::now();
                     msg?
                 }
@@ -875,7 +933,7 @@ where
                 _ = tokio::time::sleep_until(ka_deadline) => {
                     bail!("Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
                 }
-                res = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
+                res = reader.next_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
                     match res {
                         Ok(m) => {
                             last_peer_activity = tokio::time::Instant::now();
@@ -931,6 +989,7 @@ where
                             let _ = send_encrypted_offline(&mut stream, &mut channel, &safe_frame)
                                 .await;
                             stream = new_stream;
+                            reader.clear();
                             upgraded_to_p2p = true;
                             info!("Swapped active transport to Direct P2P channel");
                         }
@@ -946,6 +1005,7 @@ where
                             let _ = send_encrypted_offline(&mut stream, &mut channel, &last_write)
                                 .await;
                             stream = new_stream;
+                            reader.clear();
                             upgraded_to_p2p = true;
                         } else {
                             let fail_frame = make_bwu_upgrade_failure(bwu.upgrade_path_info);
@@ -1080,7 +1140,7 @@ where
                                                         _ = keepalive_ticker.tick() => {
                                                             let _ = send_encrypted_offline(&mut stream, &mut channel, &make_keepalive_ping()).await;
                                                         }
-                                                        frame_res = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
+                                                        frame_res = reader.next_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
                                                             last_peer_activity = tokio::time::Instant::now();
                                                             let raw_keep = frame_res.context("[stage: inbound waiting for consent]")?;
                                                             let off = channel.decrypt_frame(&raw_keep)?;
@@ -1678,6 +1738,7 @@ where
     keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive_ticker.tick().await;
     let mut last_peer_activity = tokio::time::Instant::now();
+    let mut reader = FrameReader::new();
 
     let mut accepted = false;
     while !accepted || pending_new_stream.is_some() {
@@ -1690,7 +1751,7 @@ where
             _ = tokio::time::sleep_until(ka_deadline) => {
                 bail!("[stage: waiting for Accept] Peer keepalive timeout ({} ms) exceeded", ka_timeout.as_millis());
             }
-            res = read_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
+            res = reader.next_frame_timed(&mut stream, IDLE_READ_TIMEOUT) => {
                 last_peer_activity = tokio::time::Instant::now();
                 res.context("[stage: waiting for receiver Accept]")?
             }
@@ -1734,6 +1795,7 @@ where
                     {
                         if let Some(new_stream) = pending_new_stream.take() {
                             stream = new_stream;
+                            reader.clear();
                             upgraded_to_p2p = true;
                         }
                     }
@@ -1942,7 +2004,7 @@ where
             }
             break;
         }
-        match tokio::time::timeout(remaining, read_frame(&mut stream)).await {
+        match tokio::time::timeout(remaining, reader.next_frame(&mut stream)).await {
             Ok(Ok(raw)) => {
                 if let Ok(offline) = channel.decrypt_frame(&raw) {
                     if let Some(v1) = offline.v1 {
@@ -2166,5 +2228,44 @@ mod tests {
         let mut client = TcpStream::connect(addr).await.unwrap();
         let err = read_frame_timed(&mut client, Duration::from_millis(50)).await;
         assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn frame_reader_is_cancel_safe_across_select() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0u32..4096).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut framed = Vec::with_capacity(4 + payload.len());
+            framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            framed.extend_from_slice(&payload);
+            let split = 137;
+            s.write_all(&framed[..split]).await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            s.write_all(&framed[split..]).await.unwrap();
+            s.flush().await.unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut reader = FrameReader::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        let mut cancelled_ticks = 0usize;
+        let received = loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    cancelled_ticks += 1;
+                }
+                res = reader.next_frame(&mut client) => {
+                    break res.unwrap();
+                }
+            }
+        };
+        assert!(cancelled_ticks >= 2, "expected multiple select cancellations");
+        assert_eq!(received, expected);
+        server.await.unwrap();
     }
 }
