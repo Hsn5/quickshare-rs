@@ -271,7 +271,7 @@ namespace QuickShareUI
                 string icoPath = FindIconPath();
                 if (icoPath != null)
                 {
-                    Icon = BitmapFrame.Create(new Uri(icoPath, UriKind.Absolute));
+                    Icon = LoadBestIconFrame(icoPath);
                 }
                 else
                 {
@@ -1241,6 +1241,24 @@ namespace QuickShareUI
             Content = _rootGrid;
         }
 
+        private static BitmapSource LoadBestIconFrame(string icoPath)
+        {
+            var dec = new IconBitmapDecoder(
+                new Uri(icoPath, UriKind.Absolute),
+                BitmapCreateOptions.PreservePixelFormat,
+                BitmapCacheOption.OnLoad);
+            BitmapFrame best = null;
+            foreach (var frame in dec.Frames)
+            {
+                if (best == null || frame.PixelWidth > best.PixelWidth)
+                {
+                    best = frame;
+                }
+            }
+            if (best != null && best.CanFreeze) best.Freeze();
+            return best;
+        }
+
         private UIElement BuildSidebar()
         {
             var dock = new DockPanel();
@@ -1254,10 +1272,12 @@ namespace QuickShareUI
                 {
                     Width = 34,
                     Height = 34,
-                    Source = BitmapFrame.Create(new Uri(icoFile, UriKind.Absolute)),
-                    VerticalAlignment = VerticalAlignment.Center
+                    Source = LoadBestIconFrame(icoFile),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    SnapsToDevicePixels = true,
+                    UseLayoutRounding = true
                 };
-                RenderOptions.SetBitmapScalingMode(brandImg, BitmapScalingMode.HighQuality);
+                RenderOptions.SetBitmapScalingMode(brandImg, BitmapScalingMode.Fant);
                 brand.Children.Add(brandImg);
             }
             else
